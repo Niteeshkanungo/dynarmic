@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <mcl/bit_cast.hpp>
 #include <oaknut/oaknut.hpp>
 
 #include "dynarmic/backend/arm64/a32_jitstate.h"
@@ -12,6 +13,9 @@
 #include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/reg_alloc.h"
 #include "dynarmic/common/fp/fpcr.h"
+#include "dynarmic/common/fp/fpsr.h"
+#include "dynarmic/common/fp/op/FPMulAdd.h"
+#include "dynarmic/common/fp/op/FPRoundInt.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
@@ -185,10 +189,11 @@ static void EmitFromFixed(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Ins
 
 template<>
 void EmitIR<IR::Opcode::FPAbs16>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
-    (void)code;
-    (void)ctx;
-    (void)inst;
-    ASSERT_FALSE("Unimplemented");
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    auto result = ctx.reg_alloc.WriteW(inst);
+    auto operand = ctx.reg_alloc.ReadW(args[0]);
+    RegAlloc::Realize(result, operand);
+    code.AND(result, operand, 0x7fff);
 }
 
 template<>
@@ -310,12 +315,29 @@ void EmitIR<IR::Opcode::FPMul64>(oaknut::CodeGenerator& code, EmitContext& ctx, 
     EmitThreeOp<64>(code, ctx, inst, [&](auto& Dresult, auto& Da, auto& Db) { code.FMUL(Dresult, Da, Db); });
 }
 
+// Scalar FP16 arithmetic is optional on AArch64. Use the shared FP helpers
+// so these operations also work on hosts without FEAT_FP16.
+template<auto operation>
+static void EmitHalfOperation(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    const auto helper = +[](u32 a, u32 b, u32 c, u32 fpcr, u32* fpsr) -> u32 {
+        FP::FPSR exceptions{};
+        const auto result = operation(a, b, c, FP::FPCR{fpcr}, exceptions);
+        *fpsr |= exceptions.Value();
+        return static_cast<u16>(result);
+    };
+
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.PrepareForCall(args[0], args[1], args[2]);
+    code.MOV(W3, ctx.FPCR().Value());
+    code.ADD(X4, Xstate, ctx.conf.state_fpsr_offset);
+    code.MOV(Xscratch0, mcl::bit_cast<u64>(helper));
+    code.BLR(Xscratch0);
+    ctx.reg_alloc.DefineAsRegister(inst, X0);
+}
+
 template<>
 void EmitIR<IR::Opcode::FPMulAdd16>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
-    (void)code;
-    (void)ctx;
-    (void)inst;
-    ASSERT_FALSE("Unimplemented");
+    EmitHalfOperation<FP::FPMulAdd<u16>>(code, ctx, inst);
 }
 
 template<>
@@ -330,10 +352,7 @@ void EmitIR<IR::Opcode::FPMulAdd64>(oaknut::CodeGenerator& code, EmitContext& ct
 
 template<>
 void EmitIR<IR::Opcode::FPMulSub16>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
-    (void)code;
-    (void)ctx;
-    (void)inst;
-    ASSERT_FALSE("Unimplemented");
+    EmitHalfOperation<FP::FPMulSub<u16>>(code, ctx, inst);
 }
 
 template<>
@@ -358,10 +377,12 @@ void EmitIR<IR::Opcode::FPMulX64>(oaknut::CodeGenerator& code, EmitContext& ctx,
 
 template<>
 void EmitIR<IR::Opcode::FPNeg16>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
-    (void)code;
-    (void)ctx;
-    (void)inst;
-    ASSERT_FALSE("Unimplemented");
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    auto result = ctx.reg_alloc.WriteW(inst);
+    auto operand = ctx.reg_alloc.ReadW(args[0]);
+    RegAlloc::Realize(result, operand);
+    code.EOR(result, operand, 0x8000);
+    code.UXTH(result, result);
 }
 
 template<>
@@ -430,10 +451,9 @@ void EmitIR<IR::Opcode::FPRecipStepFused64>(oaknut::CodeGenerator& code, EmitCon
 
 template<>
 void EmitIR<IR::Opcode::FPRoundInt16>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
-    (void)code;
-    (void)ctx;
-    (void)inst;
-    ASSERT_FALSE("Unimplemented");
+    EmitHalfOperation<[](u32 value, u32 mode, u32 exact, FP::FPCR fpcr, FP::FPSR& fpsr) {
+        return FP::FPRoundInt<u16>(static_cast<u16>(value), fpcr, static_cast<FP::RoundingMode>(mode), exact != 0, fpsr);
+    }>(code, ctx, inst);
 }
 
 template<>

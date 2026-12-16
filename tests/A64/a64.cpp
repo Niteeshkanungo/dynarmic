@@ -887,6 +887,37 @@ TEST_CASE("A64: FNMSUB 2", "[a64]") {
     REQUIRE(jit.GetVector(14) == Vector{0x0000000080045284, 0x0000000000000000});
 }
 
+TEST_CASE("A64: scalar FP16 fused operations, signs and exact rounding", "[a64]") {
+    A64TestEnv env;
+    A64::Jit jit{A64::UserConfig{&env}};
+    env.code_mem = {
+        0x1fc20c20,  // FMADD H0, H1, H2, H3
+        0x1fc28c24,  // FMSUB H4, H1, H2, H3
+        0x1fe20c25,  // FNMADD H5, H1, H2, H3
+        0x1fe28c26,  // FNMSUB H6, H1, H2, H3
+        0x1ee0c0a7,  // FABS H7, H5
+        0x1ee14088,  // FNEG H8, H4
+        0x1ee74029,  // FRINTX H9, H1
+        0x14000000,  // B .
+    };
+    jit.SetPC(0);
+    jit.SetVector(1, {0xffff3e00, 1});  // 1.5
+    jit.SetVector(2, {0x4000, 0});      // 2
+    jit.SetVector(3, {0x3c00, 0});      // 1
+    jit.SetFpsr(0x08000000);            // Preserve QC across the helper calls.
+    env.ticks_left = env.code_mem.size();
+    jit.Run();
+
+    REQUIRE(jit.GetVector(0) == Vector{0x4400, 0});
+    REQUIRE(jit.GetVector(4) == Vector{0xc000, 0});
+    REQUIRE(jit.GetVector(5) == Vector{0xc400, 0});
+    REQUIRE(jit.GetVector(6) == Vector{0x4000, 0});
+    REQUIRE(jit.GetVector(7) == Vector{0x4400, 0});
+    REQUIRE(jit.GetVector(8) == Vector{0x4000, 0});
+    REQUIRE(jit.GetVector(9) == Vector{0x4000, 0});
+    REQUIRE(jit.GetFpsr() == 0x08000010);  // QC and inexact
+}
+
 TEST_CASE("A64: FMADD", "[a64]") {
     A64TestEnv env;
     A64::Jit jit{A64::UserConfig{&env}};
