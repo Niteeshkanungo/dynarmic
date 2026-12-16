@@ -1,0 +1,41 @@
+name: Dynarmic tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+          - arch: ARM64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libboost-dev
+      - name: Configure
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON
+          -DDYNARMIC_TESTS=ON
+          -DDYNARMIC_WARNINGS_AS_ERRORS=OFF
+      - name: Build tests
+        run: cmake --build build --target dynarmic_tests --parallel 3
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error
