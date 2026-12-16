@@ -616,11 +616,10 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDesc
     code.ReturnFromRunCode(true);  // TODO: Check cycles
 }
 
-// A block is entered only when its whole cost fits the remaining budget, so a
-// run ends at an exact instruction count; with hook_system_instructions a
-// pending halt also stops before the block, including a linked successor.
+// Check strict budgets and pending system halts before any block executes,
+// including a linked successor.
 void A64EmitX64::EmitCheckBlockEntry(const A64EmitContext& ctx, size_t cycles) {
-    const bool budget = conf.enable_cycle_counting && !ctx.IsSingleStep() && cycles != 0;
+    const bool budget = conf.enable_cycle_counting && conf.check_cycle_budget && !ctx.IsSingleStep() && cycles != 0;
     const bool halt = conf.hook_system_instructions && !ctx.IsSingleStep();
     if (!budget && !halt) {
         return;

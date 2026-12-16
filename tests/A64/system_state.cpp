@@ -184,7 +184,9 @@ TEST_CASE("A64 pause at linked block preserves the excluded store", "[a64][syste
 
 TEST_CASE("A64 exhausted block budget restores the full PC without a store", "[a64][system]") {
     A64TestEnv env;
-    Jit jit{UserConfig{&env}};
+    UserConfig config{&env};
+    config.check_cycle_budget = true;
+    Jit jit{config};
     env.code_mem_start_address = 0x100001000;
     env.code_mem = {
         0x91000400, // ADD X0, X0, #1

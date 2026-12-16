@@ -616,6 +616,7 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
 
         .wall_clock_cntpct = conf.wall_clock_cntpct,
         .enable_cycle_counting = conf.enable_cycle_counting,
+        .check_cycle_budget = conf.check_cycle_budget,
         .guest_a64 = true,
         .check_halt_at_block_entry = conf.hook_system_instructions,
 
