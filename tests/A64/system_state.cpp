@@ -181,6 +181,7 @@ TEST_CASE("A64 pause at linked block preserves the excluded store", "[a64][syste
     jit.Run();
     REQUIRE(env.A64TestEnv::MemoryRead64(0x6000) == 0x62);
 }
+#endif
 
 TEST_CASE("A64 exhausted block budget restores the full PC without a store", "[a64][system]") {
     A64TestEnv env;
@@ -211,6 +212,5 @@ TEST_CASE("A64 exhausted block budget restores the full PC without a store", "[a
     REQUIRE(jit.GetPC() == env.code_mem_start_address + 8);
     REQUIRE(env.MemoryRead64(0x8000) == 1);
 }
-#endif
 
 }  // namespace

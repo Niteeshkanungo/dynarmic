@@ -30,6 +30,12 @@ public:
         return vaddr >= code_mem_start_address && vaddr < code_mem_start_address + code_mem.size() * 4;
     }
 
+    // Straight-line snippets without a terminator execute the B . supplied
+    // by MemoryReadCode as the last instruction of the translated block.
+    u64 TicksWithImplicitBranch() const {
+        return code_mem.size() + 1;
+    }
+
     std::optional<std::uint32_t> MemoryReadCode(u64 vaddr) override {
         if (!IsInCodeMem(vaddr)) {
             return 0x14000000;  // B .
