@@ -153,9 +153,14 @@ void EmitA64CheckMemoryAbort(oaknut::CodeGenerator& code, EmitContext& ctx, IR::
 
     const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
 
-    code.LDAR(Xscratch0, Xhalt);
-    code.TST(Xscratch0, static_cast<u32>(HaltReason::MemoryAbort));
+    code.LDAR(Wscratch0, Xhalt);
+    code.TST(Wscratch0, static_cast<u32>(HaltReason::MemoryAbort));
     code.B(EQ, end);
+    if (ctx.conf.enable_cycle_counting) {
+        const A64::LocationDescriptor start{ctx.block.Location()};
+        const u64 prefix = (current_location.PC() - start.PC()) / 4;
+        if (prefix != 0) code.SUB(Xticks, Xticks, prefix);
+    }
     code.MOV(Xscratch0, current_location.PC());
     code.STR(Xscratch0, Xstate, offsetof(A64JitState, pc));
     EmitRelocation(code, ctx, LinkTarget::ReturnFromRunCode);
@@ -411,8 +416,13 @@ void EmitIR<IR::Opcode::A64ExceptionRaised>(oaknut::CodeGenerator& code, EmitCon
     }
 
     code.MOV(X1, args[0].GetImmediateU64());
-    code.MOV(X2, args[1].GetImmediateU64());
-    EmitRelocation(code, ctx, LinkTarget::ExceptionRaised);
+    if (const auto instruction = args[2].GetImmediateU32(); instruction != 0) {
+        code.MOV(W2, instruction);
+        EmitRelocation(code, ctx, LinkTarget::SystemInstructionRaised);
+    } else {
+        code.MOV(X2, args[1].GetImmediateU64());
+        EmitRelocation(code, ctx, LinkTarget::ExceptionRaised);
+    }
 
     if (ctx.conf.enable_cycle_counting) {
         EmitRelocation(code, ctx, LinkTarget::GetTicksRemaining);

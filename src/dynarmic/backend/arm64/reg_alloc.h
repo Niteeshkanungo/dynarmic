@@ -8,6 +8,7 @@
 #include <array>
 #include <optional>
 #include <random>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -154,7 +155,7 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::vector<int> gpr_order, std::vector<int> fpr_order, size_t instruction_count)
+    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::span<const int> gpr_order, std::span<const int> fpr_order, size_t instruction_count)
             : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, values(instruction_count + 1) {}
 
     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
@@ -279,6 +280,7 @@ public:
     void DefineAsRegister(IR::Inst* inst, oaknut::Reg reg);
 
     void ReadWriteFlags(Argument& read, IR::Inst* write);
+    bool HasLiveVectors() const;
     void SpillFlags();
     void SpillAll();
 
@@ -289,7 +291,6 @@ public:
     }
 
     void UpdateAllUses();
-    void AssertAllUnlocked() const;
     void AssertNoMoreUses() const;
 
     void EmitVerboseDebuggingOutput();
@@ -308,7 +309,7 @@ private:
     template<HostLoc::Kind kind>
     int RealizeReadWriteImpl(const IR::Value& read_value, const IR::Inst* write_value);
 
-    int AllocateRegister(const std::array<HostLocInfo, 32>& regs, const std::vector<int>& order) const;
+    int AllocateRegister(const std::array<HostLocInfo, 32>& regs, std::span<const int> order) const;
     void SpillGpr(int index);
     void SpillFpr(int index);
     int FindFreeSpill() const;
@@ -332,8 +333,8 @@ private:
 
     oaknut::CodeGenerator& code;
     FpsrManager& fpsr_manager;
-    std::vector<int> gpr_order;
-    std::vector<int> fpr_order;
+    std::span<const int> gpr_order;
+    std::span<const int> fpr_order;
 
     std::array<HostLocInfo, 32> gprs;
     std::array<HostLocInfo, 32> fprs;
@@ -342,6 +343,8 @@ private:
 
     // The naming pass numbers all the instructions in this block from one.
     std::vector<ValueState> values;
+    // A location enters this set when it gains a use or changes allocation
+    // state. Check these locations after each instruction's RARegs leave scope.
     std::array<u64, 4> pending_uses{};
     mutable size_t alloc_candidate_index{};
 };
@@ -350,7 +353,10 @@ template<typename T>
 RAReg<T>::RAReg(RegAlloc& reg_alloc, RWType rw, const IR::Value& read_value, const IR::Inst* write_value)
         : reg_alloc{reg_alloc}, rw{rw}, read_value{read_value}, write_value{write_value} {
     if (rw != RWType::Write && !read_value.IsImmediate()) {
-        reg_alloc.ValueInfo(read_value.GetInst()).locked++;
+        const auto location = reg_alloc.ValueLocation(read_value.GetInst());
+        ASSERT(location);
+        reg_alloc.ValueInfo(*location).locked++;
+        reg_alloc.QueueUseUpdate(*location);
     }
 }
 
@@ -369,6 +375,10 @@ void RAReg<T>::Realize() {
     switch (rw) {
     case RWType::Read:
         reg = T{reg_alloc.RealizeReadImpl<kind>(read_value)};
+        if (read_value.IsImmediate()) {
+            // Scratch registers for immediates carry no IR uses.
+            reg_alloc.QueueUseUpdate({kind, reg->index()});
+        }
         break;
     case RWType::Write:
         reg = T{reg_alloc.RealizeWriteImpl<kind>(write_value)};

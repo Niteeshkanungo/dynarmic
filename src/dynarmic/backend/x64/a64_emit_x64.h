@@ -108,7 +108,16 @@ protected:
     FakeCall FastmemCallback(u64 rip);
 
     // Memory access helpers
+    void EmitRecordAccessPosition(A64EmitContext& ctx, IR::Inst* inst);
+    void EmitCheckBlockEntry(const A64EmitContext& ctx, size_t cycles);
+    void EmitGuestProfileEntry(const A64EmitContext& ctx, size_t cycles);
+    void EmitObserveDirectStore(A64EmitContext& ctx, Xbyak::Reg64 vaddr, size_t bitsize, const SharedLabel& end);
+    template<std::size_t bitsize>
+    void EmitExternalExclusiveReadMemory(A64EmitContext& ctx, IR::Inst* inst);
+    template<std::size_t bitsize>
+    void EmitExternalExclusiveWriteMemory(A64EmitContext& ctx, IR::Inst* inst);
     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+    bool EmitTimedReadCall(A64EmitContext&, IR::Inst*, size_t, bool, int, int, bool) { return false; }
     template<std::size_t bitsize, auto callback>
     void EmitMemoryRead(A64EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>

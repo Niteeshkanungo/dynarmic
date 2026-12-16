@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <algorithm>
+#include <array>
+
 #include "dynarmic/backend/arm64/a32_address_space.h"
 
 #include "dynarmic/backend/arm64/a32_jitstate.h"
@@ -16,6 +19,8 @@
 #include "dynarmic/frontend/A32/translate/a32_translate.h"
 #include "dynarmic/interface/A32/config.h"
 #include "dynarmic/interface/exclusive_monitor.h"
+#include "dynarmic/ir/basic_block.h"
+#include "dynarmic/ir/opcodes.h"
 #include "dynarmic/ir/opt/passes.h"
 
 namespace Dynarmic::Backend::Arm64 {
@@ -44,14 +49,14 @@ static void* EmitCallTrampoline(oaknut::CodeGenerator& code, T* this_) {
 
 template<auto mfp, bool timed = false, typename T>
 static void* EmitWrappedReadCallTrampoline(
-    oaknut::CodeGenerator& code, T* this_, A32::TimedRead32Cache* cache = nullptr) {
+    oaknut::CodeGenerator& code, T* this_, A32::TimedRead32Cache* cache = nullptr, bool scalar = false) {
     using namespace oaknut::util;
 
     const auto info = Devirtualize<mfp>(this_);
 
     oaknut::Label l_addr, l_this;
 
-    constexpr u64 save_regs = ABI_CALLER_SAVE & ~ToRegList(Xscratch0);
+    const u64 save_regs = (scalar ? ABI_CALLER_SAVE_GPRS : ABI_CALLER_SAVE) & ~ToRegList(Xscratch0);
     oaknut::Label l_cache;
 
     void* target = code.xptr<void*>();
@@ -155,14 +160,14 @@ static void* EmitExclusiveReadCallTrampoline(oaknut::CodeGenerator& code, const 
 }
 
 template<auto mfp, typename T>
-static void* EmitWrappedWriteCallTrampoline(oaknut::CodeGenerator& code, T* this_) {
+static void* EmitWrappedWriteCallTrampoline(oaknut::CodeGenerator& code, T* this_, bool scalar = false) {
     using namespace oaknut::util;
 
     const auto info = Devirtualize<mfp>(this_);
 
     oaknut::Label l_addr, l_this;
 
-    constexpr u64 save_regs = ABI_CALLER_SAVE;
+    const u64 save_regs = (scalar ? ABI_CALLER_SAVE_GPRS : ABI_CALLER_SAVE);
 
     void* target = code.xptr<void*>();
     ABI_PushRegisters(code, save_regs, 0);
@@ -218,6 +223,61 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
     EmitPrelude();
 }
 
+static IR::Value WithoutIdentity(IR::Value value) {
+    while (value.IsIdentity()) {
+        value = value.GetInst()->GetArg(0);
+    }
+    return value;
+}
+
+static bool SameOperand(IR::Value left, IR::Value right) {
+    left = WithoutIdentity(left);
+    right = WithoutIdentity(right);
+    if (left.IsImmediate() != right.IsImmediate()) {
+        return false;
+    }
+    return left.IsImmediate()
+        ? left.GetImmediateAsU64() == right.GetImmediateAsU64()
+        : left.GetInst() == right.GetInst();
+}
+
+// Compilers often compare a shifted operand and then conditionally perform
+// the same subtraction. Keep this search local to limit compile time and
+// host register lifetimes.
+static void ReuseLocalArithmetic(IR::Block& block) {
+    std::array<IR::Inst*, 8> recent{};
+    size_t next = 0;
+    for (auto& inst : block) {
+        switch (inst.GetOpcode()) {
+        case IR::Opcode::Add32:
+        case IR::Opcode::Sub32:
+        case IR::Opcode::LogicalShiftLeft32:
+        case IR::Opcode::LogicalShiftRight32:
+        case IR::Opcode::ArithmeticShiftRight32:
+        case IR::Opcode::RotateRight32:
+            break;
+        default:
+            continue;
+        }
+
+        if (!inst.HasAssociatedPseudoOperation()) {
+            for (IR::Inst* prior : recent) {
+                if (prior && prior->GetOpcode() == inst.GetOpcode()
+                    && SameOperand(prior->GetArg(0), inst.GetArg(0))
+                    && SameOperand(prior->GetArg(1), inst.GetArg(1))
+                    && SameOperand(prior->GetArg(2), inst.GetArg(2))) {
+                    inst.ReplaceUsesWith(IR::Value{prior});
+                    break;
+                }
+            }
+        }
+        if (inst.GetOpcode() != IR::Opcode::Identity) {
+            recent[next] = &inst;
+            next = (next + 1) % recent.size();
+        }
+    }
+}
+
 IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
     IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
 
@@ -227,16 +287,19 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
             .convert_nzc_to_nz = true,
             .preserve_memory_access_state = conf.check_halt_on_memory_access,
         });
-        Optimization::DeadCodeElimination(ir_block);
+        Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
     }
     if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
         Optimization::A32ConstantMemoryReads(ir_block, conf.callbacks);
         Optimization::ConstantPropagation(ir_block);
-        Optimization::DeadCodeElimination(ir_block);
+        ReuseLocalArithmetic(ir_block);
+        Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
     }
     Optimization::IdentityRemovalPass(ir_block);
     Optimization::NamingPass(ir_block);
+#ifndef NDEBUG
     Optimization::VerificationPass(ir_block);
+#endif
 
     return ir_block;
 }
@@ -247,12 +310,21 @@ void A32AddressSpace::ClearCache() {
     AddressSpace::ClearCache();
 }
 
+size_t A32AddressSpace::DispatchIndex(u64 descriptor) {
+    // The upper word must not reach the low index bits that the PC's
+    // neighbours use: a single-stepped entry differs from the ordinary one
+    // only in bit 2 of the upper word, and a step usually precedes the run
+    // that resumes at the next instruction.
+    const u32 pc = static_cast<u32>(descriptor);
+    const u32 upper = static_cast<u32>(descriptor >> 32);
+    return ((pc >> 2) ^ (upper << 12) ^ (upper >> 3) ^ (upper >> 15)) & (dispatch_entries - 1);
+}
+
 void A32AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u32>& ranges) {
     const auto affected = block_ranges.InvalidateRanges(ranges);
     for (const auto& descriptor : affected) {
         const u64 bits = descriptor.Value();
-        const size_t index = ((bits ^ (bits >> 32)) >> 2) & (dispatch_entries - 1);
-        auto& cached = dispatch_cache[index];
+        auto& cached = dispatch_cache[DispatchIndex(bits)];
         if (cached.descriptor == bits) {
             cached.entry = nullptr;
         }
@@ -261,12 +333,16 @@ void A32AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u32>&
 }
 
 CodePtr A32AddressSpace::LookupForDispatch(IR::LocationDescriptor descriptor) {
-    const auto entry = GetOrEmit(descriptor);
-    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
-        const u64 bits = descriptor.Value();
-        const size_t index = ((bits ^ (bits >> 32)) >> 2) & (dispatch_entries - 1);
-        dispatch_cache[index] = {bits, entry};
+    if (!conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+        return GetOrEmit(descriptor);
     }
+    const u64 bits = descriptor.Value();
+    auto& cached = dispatch_cache[DispatchIndex(bits)];
+    if (cached.entry && cached.descriptor == bits) {
+        return cached.entry;
+    }
+    const auto entry = GetOrEmit(descriptor);
+    cached = {bits, entry};
     return entry;
 }
 
@@ -285,6 +361,12 @@ void A32AddressSpace::EmitPrelude() {
         ? EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead32Timed, true>(code, conf.callbacks, conf.timed_read32_cache)
         : EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks);
     prelude_info.wrapped_read_memory_64 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks);
+    prelude_info.scalar_read_memory_8 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead8>(code, conf.callbacks, nullptr, true);
+    prelude_info.scalar_read_memory_16 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead16>(code, conf.callbacks, nullptr, true);
+    prelude_info.scalar_read_memory_32 = conf.enable_cycle_counting
+        ? EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead32Timed, true>(code, conf.callbacks, conf.timed_read32_cache, true)
+        : EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead32>(code, conf.callbacks, nullptr, true);
+    prelude_info.scalar_read_memory_64 = EmitWrappedReadCallTrampoline<&A32::UserCallbacks::MemoryRead64>(code, conf.callbacks, nullptr, true);
     prelude_info.exclusive_read_memory_8 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead8, u8>(code, conf);
     prelude_info.exclusive_read_memory_16 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead16, u16>(code, conf);
     prelude_info.exclusive_read_memory_32 = EmitExclusiveReadCallTrampoline<&A32::UserCallbacks::MemoryRead32, u32>(code, conf);
@@ -297,6 +379,10 @@ void A32AddressSpace::EmitPrelude() {
     prelude_info.wrapped_write_memory_16 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
     prelude_info.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
     prelude_info.wrapped_write_memory_64 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
+    prelude_info.scalar_write_memory_8 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite8>(code, conf.callbacks, true);
+    prelude_info.scalar_write_memory_16 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks, true);
+    prelude_info.scalar_write_memory_32 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks, true);
+    prelude_info.scalar_write_memory_64 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks, true);
     prelude_info.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
     prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
     prelude_info.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
@@ -306,6 +392,18 @@ void A32AddressSpace::EmitPrelude() {
     prelude_info.isb_raised = EmitCallTrampoline<&A32::UserCallbacks::InstructionSynchronizationBarrierRaised>(code, conf.callbacks);
     prelude_info.add_ticks = EmitCallTrampoline<&A32::UserCallbacks::AddTicks>(code, conf.callbacks);
     prelude_info.get_ticks_remaining = EmitCallTrampoline<&A32::UserCallbacks::GetTicksRemaining>(code, conf.callbacks);
+
+    const auto enter_guest_fpcr = [&] {
+        oaknut::Label already_set;
+        code.LDR(Wscratch0, Xstate, offsetof(A32JitState, upper_location_descriptor));
+        code.AND(Wscratch0, Wscratch0, 0xffff0000);
+        code.MRS(Xscratch1, oaknut::SystemReg::FPCR);
+        code.STR(Wscratch1, SP, offsetof(StackLayout, save_host_fpcr));
+        code.EOR(Wscratch1, Wscratch1, Wscratch0);
+        code.CBZ(Wscratch1, already_set);
+        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+        code.l(already_set);
+    };
 
     oaknut::Label return_from_run_code, l_return_to_dispatcher;
 
@@ -336,11 +434,7 @@ void A32AddressSpace::EmitPrelude() {
             code.STR(Xticks, SP, offsetof(StackLayout, cycles_to_run));
         }
 
-        code.LDR(Wscratch0, Xstate, offsetof(A32JitState, upper_location_descriptor));
-        code.AND(Wscratch0, Wscratch0, 0xffff0000);
-        code.MRS(Xscratch1, oaknut::SystemReg::FPCR);
-        code.STR(Wscratch1, SP, offsetof(StackLayout, save_host_fpcr));
-        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+        enter_guest_fpcr();
 
         code.LDAR(Wscratch0, Xhalt);
         code.CBNZ(Wscratch0, return_from_run_code);
@@ -374,11 +468,7 @@ void A32AddressSpace::EmitPrelude() {
             code.STR(Xticks, SP, offsetof(StackLayout, cycles_to_run));
         }
 
-        code.LDR(Wscratch0, Xstate, offsetof(A32JitState, upper_location_descriptor));
-        code.AND(Wscratch0, Wscratch0, 0xffff0000);
-        code.MRS(Xscratch1, oaknut::SystemReg::FPCR);
-        code.STR(Wscratch1, SP, offsetof(StackLayout, save_host_fpcr));
-        code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+        enter_guest_fpcr();
 
         oaknut::Label step_hr_loop;
         code.l(step_hr_loop);
@@ -407,10 +497,15 @@ void A32AddressSpace::EmitPrelude() {
             static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
             static_assert(sizeof(DispatchEntry) == 16 && offsetof(DispatchEntry, entry) == 8);
             oaknut::Label miss;
-            code.MOV(Xscratch0, mcl::bit_cast<u64>(dispatch_cache.data()));
+            // The same index as DispatchIndex.
             code.LDUR(Xscratch1, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
-            code.EOR(Xscratch2, Xscratch1, Xscratch1, LSR, 32);
-            code.UBFX(Xscratch2, Xscratch2, 2, dispatch_index_bits);
+            code.LSR(Xscratch0, Xscratch1, 32);
+            code.LSL(Wscratch2, Wscratch0, 12);
+            code.EOR(Wscratch2, Wscratch2, Wscratch0, LSR, 3);
+            code.EOR(Wscratch2, Wscratch2, Wscratch0, LSR, 15);
+            code.EOR(Wscratch2, Wscratch2, Wscratch1, LSR, 2);
+            code.AND(Wscratch2, Wscratch2, static_cast<u32>(dispatch_entries - 1));
+            code.MOV(Xscratch0, mcl::bit_cast<u64>(dispatch_cache.data()));
             code.ADD(Xscratch0, Xscratch0, Xscratch2, LSL, 4);
             code.LDP(Xscratch2, X19, Xscratch0, 0);
             code.CMP(Xscratch1, Xscratch2);
@@ -447,8 +542,13 @@ void A32AddressSpace::EmitPrelude() {
             code.BL(prelude_info.add_ticks);
         }
 
+        oaknut::Label host_fpcr_restored;
         code.LDR(Wscratch0, SP, offsetof(StackLayout, save_host_fpcr));
+        code.MRS(Xscratch1, oaknut::SystemReg::FPCR);
+        code.EOR(Wscratch1, Wscratch1, Wscratch0);
+        code.CBZ(Wscratch1, host_fpcr_restored);
         code.MSR(oaknut::SystemReg::FPCR, Xscratch0);
+        code.l(host_fpcr_restored);
 
         oaknut::Label exit_hr_loop;
         code.l(exit_hr_loop);
@@ -484,11 +584,16 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
 
         .check_halt_on_memory_access = conf.check_halt_on_memory_access,
         .timed_a32_memory = conf.enable_cycle_counting,
+        .a32_transfer_guard = reinterpret_cast<u64>(conf.transfer_guard),
         .state_observe_stores_offset = conf.guard_native_writes ? offsetof(A32JitState, observe_stores) : 0,
+        .state_store_guard_offset = conf.guard_native_writes ? offsetof(A32JitState, store_guard) : 0,
+        .state_access_ticks_offset = conf.record_access_position ? offsetof(A32JitState, access_ticks_remaining) : 0,
+        .state_access_pc_offset = conf.record_access_position ? offsetof(A32JitState, regs) + sizeof(u32) * 15 : 0,
 
         .page_table_pointer = mcl::bit_cast<u64>(conf.page_table),
         .page_table_address_space_bits = 32,
         .page_table_pointer_mask_bits = conf.page_table_pointer_mask_bits,
+        .code_watch_pages = mcl::bit_cast<u64>(conf.code_watch_pages),
         .silently_mirror_page_table = true,
         .absolute_offset_page_table = conf.absolute_offset_page_table,
         .detect_misaligned_access_via_page_table = conf.detect_misaligned_access_via_page_table,
@@ -501,6 +606,7 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
 
         .wall_clock_cntpct = conf.wall_clock_cntpct,
         .enable_cycle_counting = conf.enable_cycle_counting,
+        .check_cycle_budget = conf.check_cycle_budget,
 
         .always_little_endian = conf.always_little_endian,
         .thumb_only = conf.thumb_only,
@@ -524,7 +630,15 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
 void A32AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo&) {
     const A32::LocationDescriptor descriptor{block.Location()};
     const A32::LocationDescriptor end_location{block.EndLocation()};
-    const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_location.PC() - 1);
+    // Also invalidate the fast entry if a word proved beyond this ordinary
+    // block's end changes.
+    u32 end_pc = end_location.PC();
+    if (block.RestoringDivision()) {
+        end_pc = std::max(end_pc, descriptor.PC() + 4 * IR::A32RestoringDivision::instruction_count);
+    } else if (block.CountedShift()) {
+        end_pc = std::max(end_pc, descriptor.PC() + 4 * IR::A32CountedShift::instruction_count);
+    }
+    const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_pc - 1);
     block_ranges.AddRange(range, descriptor);
 }
 

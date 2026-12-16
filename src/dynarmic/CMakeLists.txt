@@ -1,6 +1,8 @@
 include(TargetArchitectureSpecificSources)
 
 add_library(dynarmic
+    backend/a32_restoring_division.h
+    backend/a32_transfer_guard.h
     backend/block_range_information.cpp
     backend/block_range_information.h
     backend/exception_handler.h
@@ -255,6 +257,8 @@ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
         frontend/A64/translate/impl/system_flag_manipulation.cpp
         interface/A64/a64.h
         interface/A64/config.h
+        interface/A64/system_state.cpp
+        interface/A64/system_state.h
         ir/opt/a64_callback_config_pass.cpp
         ir/opt/a64_get_set_elimination_pass.cpp
         ir/opt/a64_merge_interpret_blocks.cpp

@@ -7,6 +7,8 @@ OPCODE(Identity,                                            Opaque,         Opaq
 OPCODE(Breakpoint,                                          Void,                                                                           )
 OPCODE(CallHostFunction,                                    Void,           U64,            Opaque,         Opaque,         Opaque          )
 
+OPCODE(LoadHostU32,                                        U32,            U64                                                             )
+
 // A32 Context getters/setters
 A32OPC(SetCheckBit,                                         Void,           U1                                                              )
 A32OPC(GetRegister,                                         U32,            A32Reg                                                          )
@@ -65,7 +67,7 @@ A64OPC(SetFPCR,                                             Void,           U32 
 A64OPC(SetFPSR,                                             Void,           U32                                                             )
 A64OPC(SetPC,                                               Void,           U64                                                             )
 A64OPC(CallSupervisor,                                      Void,           U32                                                             )
-A64OPC(ExceptionRaised,                                     Void,           U64,            U64                                             )
+A64OPC(ExceptionRaised,                                     Void,           U64,            U64,            U32                             )
 A64OPC(DataCacheOperationRaised,                            Void,           U64,            U64,            U64                             )
 A64OPC(InstructionCacheOperationRaised,                     Void,           U64,            U64                                             )
 A64OPC(DataSynchronizationBarrier,                          Void,                                                                           )
@@ -106,6 +108,7 @@ OPCODE(IsZero32,                                            U1,             U32 
 OPCODE(IsZero64,                                            U1,             U64                                                             )
 OPCODE(TestBit,                                             U1,             U64,            U8                                              )
 OPCODE(ConditionalSelect32,                                 U32,            Cond,           U32,            U32                             )
+OPCODE(ConditionalSelect32WithNZCV,                         U32,            Cond,           U32,            U32,            NZCV            )
 OPCODE(ConditionalSelect64,                                 U64,            Cond,           U64,            U64                             )
 OPCODE(ConditionalSelectNZCV,                               NZCV,           Cond,           NZCV,           NZCV                            )
 OPCODE(LogicalShiftLeft32,                                  U32,            U32,            U8,             U1                              )

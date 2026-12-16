@@ -8,7 +8,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <unordered_map>
 #include <optional>
 
 #include "dynarmic/interface/optimization_flags.h"
@@ -49,6 +51,11 @@ enum class Exception {
     /// Attempted to execute a code block at an address for which MemoryReadCode returned std::nullopt.
     /// (Intended to be used to emulate memory protection faults.)
     NoExecuteFault,
+    /// An opt-in system instruction reached its execution boundary. This
+    /// notifies the embedder at its original PC before applying its effects.
+    SystemInstruction,
+    /// The native backend has no implementation for this instruction.
+    UnsupportedInstruction,
 };
 
 enum class DataCacheOperation {
@@ -101,6 +108,8 @@ struct UserCallbacks {
     virtual void MemoryWrite32(VAddr vaddr, std::uint32_t value) = 0;
     virtual void MemoryWrite64(VAddr vaddr, std::uint64_t value) = 0;
     virtual void MemoryWrite128(VAddr vaddr, Vector value) = 0;
+    /// Report a completed page-table store that raced watch publication.
+    virtual void MemoryWriteObserved(VAddr /*vaddr*/, std::uint32_t /*bytes*/) {}
 
     // Writes through these callbacks may not be aligned.
     virtual bool MemoryWriteExclusive8(VAddr /*vaddr*/, std::uint8_t /*value*/, std::uint8_t /*expected*/) { return false; }
@@ -108,6 +117,10 @@ struct UserCallbacks {
     virtual bool MemoryWriteExclusive32(VAddr /*vaddr*/, std::uint32_t /*value*/, std::uint32_t /*expected*/) { return false; }
     virtual bool MemoryWriteExclusive64(VAddr /*vaddr*/, std::uint64_t /*value*/, std::uint64_t /*expected*/) { return false; }
     virtual bool MemoryWriteExclusive128(VAddr /*vaddr*/, Vector /*value*/, Vector /*expected*/) { return false; }
+
+    // Used when the embedder owns physical reservations and handles aliases.
+    virtual Vector MemoryReadExclusive(VAddr /*vaddr*/, std::uint32_t /*bytes*/) { return {}; }
+    virtual bool MemoryWriteExclusive(VAddr /*vaddr*/, std::uint32_t /*bytes*/, Vector /*value*/) { return false; }
 
     // If this callback returns true, the JIT will assume MemoryRead* callbacks will always
     // return the same value at any point in time for this vaddr. The JIT may use this information
@@ -122,6 +135,9 @@ struct UserCallbacks {
     virtual void CallSVC(std::uint32_t swi) = 0;
 
     virtual void ExceptionRaised(VAddr pc, Exception exception) = 0;
+    virtual void SystemInstructionRaised(VAddr pc, std::uint32_t /*instruction*/) {
+        ExceptionRaised(pc, Exception::SystemInstruction);
+    }
     virtual void DataCacheOperationRaised(DataCacheOperation /*op*/, VAddr /*value*/) {}
     virtual void InstructionCacheOperationRaised(InstructionCacheOperation /*op*/, VAddr /*value*/) {}
     virtual void InstructionSynchronizationBarrierRaised() {}
@@ -135,11 +151,70 @@ struct UserCallbacks {
     virtual std::uint64_t GetCNTPCT() = 0;
 };
 
+/// Counters the translated code of one guest block updates on every entry.
+struct GuestProfileBlock {
+    std::uint64_t address = 0;
+    std::uint64_t entries = 0;
+    /// Instructions retired by entries made in each phase (0 idle, 1 key).
+    std::uint64_t instructions[2] = {0, 0};
+};
+
+/// Registers x0..x7 of the first entries of a watched address.
+struct GuestProfileWatch {
+    static constexpr std::uint64_t max_samples = 64;
+    std::uint64_t address = 0;
+    std::uint64_t entries = 0;
+    std::uint64_t registers[max_samples][8] = {};
+};
+
+/// Caller-owned profile. Translated code that is emitted while `enabled` is set
+/// counts every block entry; the caller clears the code cache when it changes
+/// `enabled` or the watched set, so no stale translation keeps a different
+/// instrumentation. Records have stable addresses.
+struct GuestProfile {
+    bool enabled = false;
+    std::uint32_t phase = 0;
+    std::deque<GuestProfileBlock> blocks;
+    std::unordered_map<std::uint64_t, GuestProfileBlock*> block_by_address;
+    std::deque<GuestProfileWatch> watches;
+    std::unordered_map<std::uint64_t, GuestProfileWatch*> watch_by_address;
+
+    GuestProfileBlock* Block(std::uint64_t address) {
+        auto& slot = block_by_address[address];
+        if (slot == nullptr) {
+            blocks.emplace_back();
+            blocks.back().address = address;
+            slot = &blocks.back();
+        }
+        return slot;
+    }
+    GuestProfileWatch* Watch(std::uint64_t address) {
+        const auto found = watch_by_address.find(address);
+        return found == watch_by_address.end() ? nullptr : found->second;
+    }
+    void AddWatch(std::uint64_t address) {
+        auto& slot = watch_by_address[address];
+        if (slot == nullptr) {
+            watches.emplace_back();
+            watches.back().address = address;
+            slot = &watches.back();
+        }
+    }
+};
+
 struct UserConfig {
     UserCallbacks* callbacks;
 
+    /// Optional profile the translated code updates at every block entry.
+    GuestProfile* guest_profile = nullptr;
+
     size_t processor_id = 0;
     ExclusiveMonitor* global_monitor = nullptr;
+    /// Optional arm64 halt word owned by the caller for the lifetime of the
+    /// JIT. Initialise to zero and publish UserDefined reason bits atomically.
+    volatile std::uint32_t* external_halt_word = nullptr;
+    /// Use the embedder's physical reservation callbacks in the arm64 JIT.
+    bool external_exclusive_monitor = false;
 
     /// This selects other optimizations than can't otherwise be disabled by setting other
     /// configuration options. This includes:
@@ -177,6 +252,16 @@ struct UserConfig {
     /// instruction is executed.
     bool hook_hint_instructions = false;
 
+    /// Route privileged register and system operations through
+    /// ExceptionRaised(SystemInstruction). Each such operation and each
+    /// timing hint starts its own block. At callback entry PC points to
+    /// the next instruction, and the callback is given the original PC.
+    bool hook_system_instructions = false;
+
+    // The embedder uses coherent RAM in EL1 without an emulated data cache.
+    // Selected clean and invalidate instructions have no data to reconcile.
+    bool coherent_el1_data_cache = false;
+
     /// Counter-timer frequency register. The value of the register is not interpreted by
     /// dynarmic.
     std::uint32_t cntfrq_el0 = 600000000;
@@ -213,6 +298,14 @@ struct UserConfig {
     /// same integer and update the pointer attribute pair atomically.
     /// If the configured value is 3, all pointers will be forcefully aligned to 8 bytes.
     int page_table_pointer_mask_bits = 0;
+    /// Optional host revision words for detecting new watches on writable pages.
+    /// The local revision describes the installed slots. The shared revision
+    /// is read with acquire ordering after each direct store. On mismatch the
+    /// callback must report the completed store and refresh the writable slots.
+    /// With page-relative offsets, writable entries must use aligned 4 KiB
+    /// backing pages. Misaligned scalar stores then take the memory callback.
+    const std::uint64_t* page_table_write_revision = nullptr;
+    const void* page_table_watch_revision = nullptr;
     /// Determines what happens if the guest accesses an entry that is off the end of the
     /// page table. If true, Dynarmic will silently mirror page_table's address space. If
     /// false, accessing memory outside of page_table bounds will result in a call to the
@@ -280,6 +373,10 @@ struct UserConfig {
     /// This allows accurately emulating protection fault handlers. If true, we check
     /// for exit after every data memory access by the emulated program.
     bool check_halt_on_memory_access = false;
+
+    /// Publish the instruction PC and pre-instruction budget to data memory
+    /// callbacks on the ARM64 host backend.
+    bool track_memory_access = false;
 
     /// This option allows you to disable cycle counting. If this is set to false,
     /// AddTicks and GetTicksRemaining are never called, and no cycle counting is done.

@@ -21,7 +21,19 @@ struct JitStateInfo {
             , offsetof_cpsr_nzcv(offsetof(JitStateType, cpsr_nzcv))
             , offsetof_fpsr_exc(offsetof(JitStateType, fpsr_exc))
             , offsetof_fpsr_qc(offsetof(JitStateType, fpsr_qc))
-            , offsetof_halt_reason(offsetof(JitStateType, halt_reason)) {}
+            , offsetof_halt_reason(offsetof(JitStateType, halt_reason))
+            , offsetof_halt_word(HaltWordOffset<JitStateType>()) {}
+
+    template<typename JitStateType>
+    static constexpr size_t HaltWordOffset() {
+        if constexpr (requires { JitStateType::halt_word; }) {
+            return offsetof(JitStateType, halt_word);
+        } else {
+            return no_halt_word;
+        }
+    }
+
+    static constexpr size_t no_halt_word = ~size_t(0);
 
     const size_t offsetof_guest_MXCSR;
     const size_t offsetof_asimd_MXCSR;
@@ -33,6 +45,9 @@ struct JitStateInfo {
     const size_t offsetof_fpsr_exc;
     const size_t offsetof_fpsr_qc;
     const size_t offsetof_halt_reason;
+    /// Offset of a pointer to the halt word, or no_halt_word when the halt
+    /// word is halt_reason itself.
+    const size_t offsetof_halt_word;
 };
 
 }  // namespace Dynarmic::Backend::X64

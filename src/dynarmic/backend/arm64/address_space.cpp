@@ -162,14 +162,26 @@ void AddressSpace::Link(const EmittedBlockInfo& block_info) {
         case LinkTarget::ReadMemory128:
             c.BL(prelude_info.read_memory_128);
             break;
+        case LinkTarget::ScalarReadMemory8:
+            c.BL(prelude_info.scalar_read_memory_8);
+            break;
         case LinkTarget::WrappedReadMemory8:
             c.BL(prelude_info.wrapped_read_memory_8);
+            break;
+        case LinkTarget::ScalarReadMemory16:
+            c.BL(prelude_info.scalar_read_memory_16);
             break;
         case LinkTarget::WrappedReadMemory16:
             c.BL(prelude_info.wrapped_read_memory_16);
             break;
+        case LinkTarget::ScalarReadMemory32:
+            c.BL(prelude_info.scalar_read_memory_32);
+            break;
         case LinkTarget::WrappedReadMemory32:
             c.BL(prelude_info.wrapped_read_memory_32);
+            break;
+        case LinkTarget::ScalarReadMemory64:
+            c.BL(prelude_info.scalar_read_memory_64);
             break;
         case LinkTarget::WrappedReadMemory64:
             c.BL(prelude_info.wrapped_read_memory_64);
@@ -207,20 +219,35 @@ void AddressSpace::Link(const EmittedBlockInfo& block_info) {
         case LinkTarget::WriteMemory128:
             c.BL(prelude_info.write_memory_128);
             break;
+        case LinkTarget::ScalarWriteMemory8:
+            c.BL(prelude_info.scalar_write_memory_8);
+            break;
         case LinkTarget::WrappedWriteMemory8:
             c.BL(prelude_info.wrapped_write_memory_8);
+            break;
+        case LinkTarget::ScalarWriteMemory16:
+            c.BL(prelude_info.scalar_write_memory_16);
             break;
         case LinkTarget::WrappedWriteMemory16:
             c.BL(prelude_info.wrapped_write_memory_16);
             break;
+        case LinkTarget::ScalarWriteMemory32:
+            c.BL(prelude_info.scalar_write_memory_32);
+            break;
         case LinkTarget::WrappedWriteMemory32:
             c.BL(prelude_info.wrapped_write_memory_32);
+            break;
+        case LinkTarget::ScalarWriteMemory64:
+            c.BL(prelude_info.scalar_write_memory_64);
             break;
         case LinkTarget::WrappedWriteMemory64:
             c.BL(prelude_info.wrapped_write_memory_64);
             break;
         case LinkTarget::WrappedWriteMemory128:
             c.BL(prelude_info.wrapped_write_memory_128);
+            break;
+        case LinkTarget::ObservedWriteMemory:
+            c.BL(prelude_info.observed_write_memory);
             break;
         case LinkTarget::ExclusiveWriteMemory8:
             c.BL(prelude_info.exclusive_write_memory_8);
@@ -242,6 +269,9 @@ void AddressSpace::Link(const EmittedBlockInfo& block_info) {
             break;
         case LinkTarget::ExceptionRaised:
             c.BL(prelude_info.exception_raised);
+            break;
+        case LinkTarget::SystemInstructionRaised:
+            c.BL(prelude_info.system_instruction_raised);
             break;
         case LinkTarget::InstructionSynchronizationBarrierRaised:
             c.BL(prelude_info.isb_raised);

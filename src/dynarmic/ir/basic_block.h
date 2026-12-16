@@ -27,6 +27,20 @@ namespace Dynarmic::IR {
 enum class Cond;
 enum class Opcode;
 
+struct A32CountedShift {
+    static constexpr u32 instruction_count = 4;
+    u8 shifted;
+    u8 counter;
+};
+
+struct A32RestoringDivision {
+    static constexpr u32 instruction_count = 16;
+    u8 remainder;
+    u8 divisor;
+    u8 place;
+    u8 quotient;
+};
+
 /**
  * A basic block. It consists of zero or more instructions followed by exactly one terminal.
  * Note that this is a linear IR and not a pure tree-based IR: i.e.: there is an ordering to
@@ -100,6 +114,10 @@ public:
     LocationDescriptor Location() const;
     /// Gets the end location for this basic block.
     LocationDescriptor EndLocation() const;
+
+    /// Guest ticks before this Thumb block's one trailing scalar access.
+    std::optional<size_t> ThumbAccessPrefix() const { return thumb_access_prefix; }
+    void SetThumbAccessPrefix(size_t prefix) { thumb_access_prefix = prefix; }
     /// Sets the end location for this basic block.
     void SetEndLocation(const LocationDescriptor& descriptor);
 
@@ -139,11 +157,17 @@ public:
     /// Gets an immutable reference to the cycle count for this basic block.
     const size_t& CycleCount() const;
 
+    void SetRestoringDivision(A32RestoringDivision division) { restoring_division = division; }
+    std::optional<A32RestoringDivision> RestoringDivision() const { return restoring_division; }
+    void SetCountedShift(A32CountedShift loop) { counted_shift = loop; }
+    std::optional<A32CountedShift> CountedShift() const { return counted_shift; }
+
 private:
     /// Description of the starting location of this block
     LocationDescriptor location;
     /// Description of the end location of this block
     LocationDescriptor end_location;
+    std::optional<size_t> thumb_access_prefix;
     /// Conditional to pass in order to execute this block
     Cond cond;
     /// Block to execute next if `cond` did not pass.
@@ -160,6 +184,8 @@ private:
 
     /// Number of cycles this block takes to execute.
     size_t cycle_count = 0;
+    std::optional<A32RestoringDivision> restoring_division;
+    std::optional<A32CountedShift> counted_shift;
 };
 
 /// Returns a string representation of the contents of block. Intended for debugging.

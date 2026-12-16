@@ -67,6 +67,19 @@ std::vector<ASIMDMatcher<V>> GetASIMDDecodeTable() {
 
 template<typename V>
 std::optional<std::reference_wrapper<const ASIMDMatcher<V>>> DecodeASIMD(u32 instruction) {
+    // Skip the matcher scan when the opcode violates a fixed bit shared by
+    // all encodings in this table, without duplicating the opcode patterns.
+    static constexpr auto fixed = []() consteval {
+        typename Decoder::detail::detail<ASIMDMatcher<V>>::FixedBits bits;
+#define INST(fn, name, bitstring) bits.Add(bitstring);
+#include "./asimd.inc"
+#undef INST
+        return bits;
+    }();
+    if (!fixed.Matches(instruction)) {
+        return std::nullopt;
+    }
+
     static const auto table = GetASIMDDecodeTable<V>();
 
     const auto matches_instruction = [instruction](const auto& matcher) { return matcher.Matches(instruction); };

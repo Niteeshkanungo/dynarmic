@@ -120,15 +120,23 @@ void ABI_PopCallerSaveRegistersAndAdjustStack(BlockOfCode& code, size_t frame_si
     ABI_PopRegistersAndAdjustStack(code, frame_size, ABI_ALL_CALLER_SAVE);
 }
 
-void ABI_PushCallerSaveRegistersAndAdjustStackExcept(BlockOfCode& code, HostLoc exception) {
+void ABI_PushCallerSaveRegistersAndAdjustStackExcept(BlockOfCode& code, HostLoc exception, bool scalar) {
     std::vector<HostLoc> regs;
-    std::remove_copy(ABI_ALL_CALLER_SAVE.begin(), ABI_ALL_CALLER_SAVE.end(), std::back_inserter(regs), exception);
+    for (HostLoc reg : ABI_ALL_CALLER_SAVE) {
+        if (reg != exception && (!scalar || !HostLocIsXMM(reg))) {
+            regs.push_back(reg);
+        }
+    }
     ABI_PushRegistersAndAdjustStack(code, 0, regs);
 }
 
-void ABI_PopCallerSaveRegistersAndAdjustStackExcept(BlockOfCode& code, HostLoc exception) {
+void ABI_PopCallerSaveRegistersAndAdjustStackExcept(BlockOfCode& code, HostLoc exception, bool scalar) {
     std::vector<HostLoc> regs;
-    std::remove_copy(ABI_ALL_CALLER_SAVE.begin(), ABI_ALL_CALLER_SAVE.end(), std::back_inserter(regs), exception);
+    for (HostLoc reg : ABI_ALL_CALLER_SAVE) {
+        if (reg != exception && (!scalar || !HostLocIsXMM(reg))) {
+            regs.push_back(reg);
+        }
+    }
     ABI_PopRegistersAndAdjustStack(code, 0, regs);
 }
 

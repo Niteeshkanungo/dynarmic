@@ -5,6 +5,8 @@
 
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 
+#include <limits>
+
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include <mcl/assert.hpp>
@@ -93,6 +95,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     const u8* const entrypoint = code.getCurr();
 
     ASSERT(block.GetCondition() == IR::Cond::AL);
+    EmitCheckBlockEntry(ctx, block.CycleCount());
+    EmitGuestProfileEntry(ctx, block.CycleCount());
 
     for (auto iter = block.begin(); iter != block.end(); ++iter) {
         IR::Inst* inst = &*iter;
@@ -494,6 +498,13 @@ void A64EmitX64::EmitA64ExceptionRaised(A64EmitContext& ctx, IR::Inst* inst) {
     ASSERT(args[0].IsImmediate() && args[1].IsImmediate());
     const u64 pc = args[0].GetImmediateU64();
     const u64 exception = args[1].GetImmediateU64();
+    if (const auto instruction = args[2].GetImmediateU32(); instruction != 0) {
+        Devirtualize<&A64::UserCallbacks::SystemInstructionRaised>(conf.callbacks).EmitCall(code, [&](RegList param) {
+            code.mov(param[0], pc);
+            code.mov(param[1], instruction);
+        });
+        return;
+    }
     Devirtualize<&A64::UserCallbacks::ExceptionRaised>(conf.callbacks).EmitCall(code, [&](RegList param) {
         code.mov(param[0], pc);
         code.mov(param[1], exception);
@@ -605,6 +616,69 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDesc
     code.ReturnFromRunCode(true);  // TODO: Check cycles
 }
 
+// A block is entered only when its whole cost fits the remaining budget, so a
+// run ends at an exact instruction count; with hook_system_instructions a
+// pending halt also stops before the block, including a linked successor.
+void A64EmitX64::EmitCheckBlockEntry(const A64EmitContext& ctx, size_t cycles) {
+    const bool budget = conf.enable_cycle_counting && !ctx.IsSingleStep() && cycles != 0;
+    const bool halt = conf.hook_system_instructions && !ctx.IsSingleStep();
+    if (!budget && !halt) {
+        return;
+    }
+    ASSERT(cycles < std::numeric_limits<s32>::max());
+    Xbyak::Label refused, fits;
+    if (budget) {
+        code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], static_cast<u32>(cycles));
+        if (halt) {
+            code.jl(refused);
+        } else {
+            code.jge(fits);
+        }
+    }
+    if (halt) {
+        code.cmp(code.HaltWord(rax), 0);
+        code.je(fits);
+    }
+    code.L(refused);
+    // Linked blocks can reach this entry without updating the stored guest PC.
+    code.mov(rax, A64::LocationDescriptor{ctx.Location()}.PC());
+    code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
+    code.ForceReturnFromRunCode();
+    code.L(fits);
+}
+
+// Counts the entry and its instructions in the block's record, and keeps x0..x7
+// of the first entries of a watched address. Emitted only while the profile is
+// enabled, so a run without a profile pays nothing.
+void A64EmitX64::EmitGuestProfileEntry(const A64EmitContext& ctx, size_t cycles) {
+    A64::GuestProfile* const profile = conf.guest_profile;
+    if (profile == nullptr || !profile->enabled || ctx.IsSingleStep()) {
+        return;
+    }
+    const u64 pc = A64::LocationDescriptor{ctx.Location()}.PC();
+    A64::GuestProfileBlock* const record = profile->Block(pc);
+    code.mov(rax, reinterpret_cast<u64>(record));
+    code.add(qword[rax + offsetof(A64::GuestProfileBlock, entries)], 1);
+    code.mov(rcx, reinterpret_cast<u64>(&profile->phase));
+    code.mov(ecx, dword[rcx]);
+    code.add(qword[rax + rcx * 8 + offsetof(A64::GuestProfileBlock, instructions)], static_cast<u32>(cycles));
+    if (A64::GuestProfileWatch* const watch = profile->Watch(pc)) {
+        Xbyak::Label done;
+        code.mov(rax, reinterpret_cast<u64>(watch));
+        code.mov(rcx, qword[rax + offsetof(A64::GuestProfileWatch, entries)]);
+        code.add(qword[rax + offsetof(A64::GuestProfileWatch, entries)], 1);
+        code.cmp(rcx, static_cast<u32>(A64::GuestProfileWatch::max_samples));
+        code.jae(done);
+        code.shl(rcx, 6);
+        code.lea(rax, ptr[rax + rcx + offsetof(A64::GuestProfileWatch, registers)]);
+        for (size_t i = 0; i < 8; i++) {
+            code.mov(rdx, qword[r15 + offsetof(A64JitState, reg) + i * sizeof(u64)]);
+            code.mov(qword[rax + i * sizeof(u64)], rdx);
+        }
+        code.L(done);
+    }
+}
+
 void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescriptor, bool) {
     code.ReturnFromRunCode();
 }
@@ -627,7 +701,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
             EmitPatchJg(terminal.next);
         }
     } else {
-        code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
+        code.cmp(code.HaltWord(rax), 0);
 
         patch_information[terminal.next].jz.push_back(code.getCurr());
         if (const auto next_bb = GetBasicBlock(terminal.next)) {
@@ -701,7 +775,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescr
 }
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
-    code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
+    code.cmp(code.HaltWord(rax), 0);
     code.jne(code.GetForceReturnFromRunCodeAddress());
     EmitTerminal(terminal.else_, initial_location, is_single_step);
 }

@@ -11,12 +11,23 @@ namespace Dynarmic::A32 {
 
 // B <label>
 bool TranslatorVisitor::arm_B(Cond cond, Imm<24> imm24) {
+    const u32 imm32 = mcl::bit::sign_extend<26, u32>(imm24.ZeroExtend() << 2) + 8;
+    const auto new_location = ir.current_location.AdvancePC(imm32);
+    if (cond_state == ConditionalState::None && !ir.block.empty()
+        && cond != Cond::AL && cond != Cond::NV) {
+        // The branch only changes the next PC. Retire it in this block on
+        // both paths, testing the flags left by the prefix.
+        ir.SetTerm(IR::Term::If{
+            cond,
+            IR::Term::LinkBlock{new_location},
+            IR::Term::LinkBlock{ir.current_location.AdvancePC(4)},
+        });
+        return false;
+    }
+
     if (!ArmConditionPassed(cond)) {
         return true;
     }
-
-    const u32 imm32 = mcl::bit::sign_extend<26, u32>(imm24.ZeroExtend() << 2) + 8;
-    const auto new_location = ir.current_location.AdvancePC(imm32);
     ir.SetTerm(IR::Term::LinkBlock{new_location});
     return false;
 }

@@ -22,6 +22,19 @@ using VFPMatcher = Decoder::Matcher<Visitor, u32>;
 
 template<typename V>
 std::optional<std::reference_wrapper<const VFPMatcher<V>>> DecodeVFP(u32 instruction) {
+    // Skip the matcher scan when the opcode violates a fixed bit shared by
+    // all encodings in this table, without duplicating the opcode patterns.
+    static constexpr auto fixed = []() consteval {
+        typename Decoder::detail::detail<VFPMatcher<V>>::FixedBits bits;
+#define INST(fn, name, bitstring) bits.Add(bitstring);
+#include "./vfp.inc"
+#undef INST
+        return bits;
+    }();
+    if (!fixed.Matches(instruction)) {
+        return std::nullopt;
+    }
+
     using Table = std::vector<VFPMatcher<V>>;
 
     static const struct Tables {

@@ -89,7 +89,14 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ScratchGpr().getIdx();
 
-    const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
+#ifdef A32_SCALAR_CALLBACKS
+    const bool scalar = !ordered && !ctx.reg_alloc.HasLiveXmms();
+    auto& callbacks = scalar ? scalar_read_fallbacks : read_fallbacks;
+#else
+    [[maybe_unused]] constexpr bool scalar = false;
+    auto& callbacks = read_fallbacks;
+#endif
+    const auto wrapped_fn = callbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 
     SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
 
@@ -119,12 +126,27 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     } else {
         // Use page table
         ASSERT(conf.page_table);
-        const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
+        const auto src_ptr = [&] {
+#ifdef A32_SCALAR_CALLBACKS
+            if (bitsize == 32 && !ordered && ctx.guarded_words &&
+                A32::LocationDescriptor{IR::LocationDescriptor{inst->GetArg(0).GetU64()}}.PC() == ctx.Location().PC()) {
+                const auto page = ctx.reg_alloc.ScratchGpr();
+                code.mov(page, qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, guarded_page)]);
+                code.test(page, page);
+                code.jz(*abort, code.T_NEAR);
+                return Xbyak::RegExp{page + vaddr};
+            }
+#endif
+            return EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr, false);
+        }();
         EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
-            code.call(wrapped_fn);
+            EmitRecordAccessPosition(ctx, inst);
+            if (!EmitTimedReadCall(ctx, inst, bitsize, ordered, vaddr.getIdx(), value_idx, scalar)) {
+                code.call(wrapped_fn);
+            }
             EmitCheckMemoryAbort(ctx, inst, end.get());
             code.jmp(*end, code.T_NEAR);
         });
@@ -176,7 +198,14 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
                             ? ctx.reg_alloc.UseXmm(args[2]).getIdx()
                             : (ordered ? ctx.reg_alloc.UseScratchGpr(args[2]).getIdx() : ctx.reg_alloc.UseGpr(args[2]).getIdx());
 
-    const auto wrapped_fn = write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
+#ifdef A32_SCALAR_CALLBACKS
+    const bool scalar = !ordered && !ctx.reg_alloc.HasLiveXmms();
+    auto& callbacks = scalar ? scalar_write_fallbacks : write_fallbacks;
+#else
+    [[maybe_unused]] constexpr bool scalar = false;
+    auto& callbacks = write_fallbacks;
+#endif
+    const auto wrapped_fn = callbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 
     SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
 
@@ -206,11 +235,25 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
     } else {
         // Use page table
         ASSERT(conf.page_table);
-        const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
+        const auto dest_ptr = [&] {
+#ifdef A32_SCALAR_CALLBACKS
+            if (bitsize == 32 && !ordered && ctx.guarded_words &&
+                A32::LocationDescriptor{IR::LocationDescriptor{inst->GetArg(0).GetU64()}}.PC() == ctx.Location().PC()) {
+                const auto page = ctx.reg_alloc.ScratchGpr();
+                code.mov(page, qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, guarded_page)]);
+                code.test(page, page);
+                code.jz(*abort, code.T_NEAR);
+                return Xbyak::RegExp{page + vaddr};
+            }
+#endif
+            return EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr, true);
+        }();
         EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+        EmitObserveDirectStore(ctx, vaddr, bitsize, end);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
+            EmitRecordAccessPosition(ctx, inst);
             code.call(wrapped_fn);
             EmitCheckMemoryAbort(ctx, inst, end.get());
             code.jmp(*end, code.T_NEAR);

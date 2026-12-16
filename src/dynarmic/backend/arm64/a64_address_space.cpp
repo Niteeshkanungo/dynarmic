@@ -77,6 +77,9 @@ static void* EmitExclusiveReadCallTrampoline(oaknut::CodeGenerator& code, const 
     oaknut::Label l_addr, l_this;
 
     auto fn = [](const A64::UserConfig& conf, A64::VAddr vaddr) -> T {
+        if (conf.external_exclusive_monitor) {
+            return static_cast<T>(conf.callbacks->MemoryReadExclusive(vaddr, sizeof(T))[0]);
+        }
         return conf.global_monitor->ReadAndMark<T>(conf.processor_id, vaddr, [&]() -> T {
             return (conf.callbacks->*callback)(vaddr);
         });
@@ -132,6 +135,9 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
     oaknut::Label l_addr, l_this;
 
     auto fn = [](const A64::UserConfig& conf, A64::VAddr vaddr, T value) -> u32 {
+        if (conf.external_exclusive_monitor) {
+            return conf.callbacks->MemoryWriteExclusive(vaddr, sizeof(T), Vector{value, 0}) ? 0 : 1;
+        }
         return conf.global_monitor->DoExclusiveOperation<T>(conf.processor_id, vaddr,
                                                             [&](T expected) -> bool {
                                                                 return (conf.callbacks->*callback)(vaddr, value, expected);
@@ -215,6 +221,9 @@ static void* EmitExclusiveRead128CallTrampoline(oaknut::CodeGenerator& code, con
     oaknut::Label l_addr, l_this;
 
     auto fn = [](const A64::UserConfig& conf, A64::VAddr vaddr) -> Vector {
+        if (conf.external_exclusive_monitor) {
+            return conf.callbacks->MemoryReadExclusive(vaddr, 16);
+        }
         return conf.global_monitor->ReadAndMark<Vector>(conf.processor_id, vaddr, [&]() -> Vector {
             return conf.callbacks->MemoryRead128(vaddr);
         });
@@ -297,6 +306,9 @@ static void* EmitExclusiveWrite128CallTrampoline(oaknut::CodeGenerator& code, co
     oaknut::Label l_addr, l_this;
 
     auto fn = [](const A64::UserConfig& conf, A64::VAddr vaddr, Vector value) -> u32 {
+        if (conf.external_exclusive_monitor) {
+            return conf.callbacks->MemoryWriteExclusive(vaddr, 16, value) ? 0 : 1;
+        }
         return conf.global_monitor->DoExclusiveOperation<Vector>(conf.processor_id, vaddr,
                                                                  [&](Vector expected) -> bool {
                                                                      return conf.callbacks->MemoryWriteExclusive128(vaddr, value, expected);
@@ -330,16 +342,21 @@ A64AddressSpace::A64AddressSpace(const A64::UserConfig& conf)
 IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
     const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
     IR::Block ir_block = A64::Translate(A64::LocationDescriptor{descriptor}, get_code,
-                                        {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+                                        {.define_unpredictable_behaviour = conf.define_unpredictable_behaviour,
+                                         .wall_clock_cntpct = conf.wall_clock_cntpct,
+                                         .hook_system_instructions = conf.hook_system_instructions,
+                                         .coherent_el1_data_cache = conf.coherent_el1_data_cache,
+                                         .external_exclusive_monitor = conf.external_exclusive_monitor});
 
     Optimization::A64CallbackConfigPass(ir_block, conf);
-    if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
-        Optimization::A64GetSetElimination(ir_block);
-        Optimization::DeadCodeElimination(ir_block);
+    const bool precise = conf.check_halt_on_memory_access;
+    if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
+        Optimization::A64GetSetElimination(ir_block, precise);
+        Optimization::DeadCodeElimination(ir_block, precise);
     }
     if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
         Optimization::ConstantPropagation(ir_block);
-        Optimization::DeadCodeElimination(ir_block);
+        Optimization::DeadCodeElimination(ir_block, precise);
     }
     if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
         Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
@@ -352,6 +369,14 @@ IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
 
 void A64AddressSpace::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {
     InvalidateBasicBlocks(block_ranges.InvalidateRanges(ranges));
+}
+
+const EmittedBlockInfo* A64AddressSpace::FindLocalBlock(IR::LocationDescriptor descriptor) {
+    const auto entry = Get(descriptor);
+    if (const auto it = block_infos.find(entry); it != block_infos.end() && it->second.local_instructions != 0) {
+        return &it->second;
+    }
+    return nullptr;
 }
 
 void A64AddressSpace::EmitPrelude() {
@@ -384,6 +409,10 @@ void A64AddressSpace::EmitPrelude() {
     prelude_info.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A64::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
     prelude_info.wrapped_write_memory_64 = EmitWrappedWriteCallTrampoline<&A64::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
     prelude_info.wrapped_write_memory_128 = EmitWrappedWrite128CallTrampoline(code, conf.callbacks);
+    if (conf.page_table_watch_revision != nullptr) {
+        prelude_info.observed_write_memory =
+            EmitWrappedWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteObserved>(code, conf.callbacks);
+    }
     prelude_info.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
     prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
     prelude_info.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A64::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
@@ -391,6 +420,7 @@ void A64AddressSpace::EmitPrelude() {
     prelude_info.exclusive_write_memory_128 = EmitExclusiveWrite128CallTrampoline(code, conf);
     prelude_info.call_svc = EmitCallTrampoline<&A64::UserCallbacks::CallSVC>(code, conf.callbacks);
     prelude_info.exception_raised = EmitCallTrampoline<&A64::UserCallbacks::ExceptionRaised>(code, conf.callbacks);
+    prelude_info.system_instruction_raised = EmitCallTrampoline<&A64::UserCallbacks::SystemInstructionRaised>(code, conf.callbacks);
     prelude_info.isb_raised = EmitCallTrampoline<&A64::UserCallbacks::InstructionSynchronizationBarrierRaised>(code, conf.callbacks);
     prelude_info.ic_raised = EmitCallTrampoline<&A64::UserCallbacks::InstructionCacheOperationRaised>(code, conf.callbacks);
     prelude_info.dc_raised = EmitCallTrampoline<&A64::UserCallbacks::DataCacheOperationRaised>(code, conf.callbacks);
@@ -412,6 +442,8 @@ void A64AddressSpace::EmitPrelude() {
         }
         if (conf.fastmem_pointer) {
             code.MOV(Xfastmem, *conf.fastmem_pointer);
+        } else if (conf.hook_system_instructions && conf.enable_cycle_counting) {
+            code.LDR(Xfastmem.toW(), Xstate, offsetof(A64JitState, local_only));
         }
 
         if (conf.HasOptimization(OptimizationFlag::ReturnStackBuffer)) {
@@ -496,10 +528,18 @@ void A64AddressSpace::EmitPrelude() {
         code.MOV(X1, Xstate);
         code.LDR(Xscratch0, l_addr);
         code.BLR(Xscratch0);
+        if (conf.hook_system_instructions && conf.enable_cycle_counting && !conf.fastmem_pointer) {
+            code.CBZ(X0, return_from_run_code);
+        }
         code.BR(X0);
 
         const auto fn = [](A64AddressSpace& self, A64JitState& context) -> CodePtr {
-            return self.GetOrEmit(context.GetLocationDescriptor());
+            const auto location = context.GetLocationDescriptor();
+            if (context.local_only) {
+                const auto* block = self.FindLocalBlock(location);
+                return block ? block->entry_point : nullptr;
+            }
+            return self.GetOrEmit(location);
         };
 
         code.align(8);
@@ -555,10 +595,15 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
         .tpidr_el0 = conf.tpidr_el0,
 
         .check_halt_on_memory_access = conf.check_halt_on_memory_access,
+        .external_exclusive_monitor = conf.external_exclusive_monitor,
+        .state_access_ticks_offset = conf.track_memory_access && conf.enable_cycle_counting ? offsetof(A64JitState, access_ticks_remaining) : 0,
+        .state_access_pc_offset = offsetof(A64JitState, access_pc),
 
         .page_table_pointer = mcl::bit_cast<u64>(conf.page_table),
         .page_table_address_space_bits = conf.page_table_address_space_bits,
         .page_table_pointer_mask_bits = conf.page_table_pointer_mask_bits,
+        .page_table_write_revision = mcl::bit_cast<u64>(conf.page_table_write_revision),
+        .page_table_watch_revision = mcl::bit_cast<u64>(conf.page_table_watch_revision),
         .silently_mirror_page_table = conf.silently_mirror_page_table,
         .absolute_offset_page_table = conf.absolute_offset_page_table,
         .detect_misaligned_access_via_page_table = conf.detect_misaligned_access_via_page_table,
@@ -571,6 +616,8 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
 
         .wall_clock_cntpct = conf.wall_clock_cntpct,
         .enable_cycle_counting = conf.enable_cycle_counting,
+        .guest_a64 = true,
+        .check_halt_at_block_entry = conf.hook_system_instructions,
 
         .always_little_endian = true,
 

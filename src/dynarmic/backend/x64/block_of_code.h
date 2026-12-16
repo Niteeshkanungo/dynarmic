@@ -33,6 +33,10 @@ struct RunCodeCallbacks {
     std::unique_ptr<Callback> AddTicks;
     std::unique_ptr<Callback> GetTicksRemaining;
     bool enable_cycle_counting;
+    /// Emits the location descriptor of the current guest state into rbx,
+    /// clobbering only rcx. When present, the dispatcher remembers the
+    /// blocks it looked up.
+    std::function<void(BlockOfCode&)> EmitLocationDescriptor = {};
 };
 
 class BlockOfCode final : public Xbyak::CodeGenerator {
@@ -74,9 +78,14 @@ public:
     /// Code emitter: Updates cycles remaining my calling cb.AddTicks and cb.GetTicksRemaining
     /// @note this clobbers ABI caller-save registers
     void UpdateTicks();
-    /// Code emitter: Performs a block lookup based on current state
+    /// Code emitter: Performs a block lookup based on current state, under the host MXCSR
     /// @note this clobbers ABI caller-save registers
     void LookupBlock();
+
+    /// Forgets every block the dispatcher remembered.
+    void ClearDispatchCache();
+    /// Forgets the block the dispatcher remembered for this location.
+    void InvalidateDispatch(u64 descriptor);
 
     /// Code emitter: Load required flags for conditional cond from rax into host rflags
     void LoadRequiredFlagsForCondFromRax(IR::Cond cond);
@@ -174,6 +183,10 @@ public:
 
     JitStateInfo GetJitStateInfo() const { return jsi; }
 
+    /// The halt word as a dword operand. When the jit state reaches it through
+    /// a pointer, this first loads the pointer into scratch.
+    Xbyak::Address HaltWord(Xbyak::Reg64 scratch);
+
     bool HasHostFeature(HostFeature feature) const {
         return (host_features & feature) == feature;
     }
@@ -198,6 +211,18 @@ private:
     static constexpr size_t FORCE_RETURN = 1 << 1;
     std::array<const void*, 4> return_from_run_code;
     void GenRunCode(std::function<void(BlockOfCode&)> rcp);
+    /// Code emitter: Makes the guest (entry) or saved host (exit) MXCSR current, clobbering scratch
+    void SwitchMxcsrIfChanged(bool entry, Xbyak::Reg32 scratch);
+
+    struct DispatchEntry {
+        u64 descriptor;
+        CodePtr entry;
+    };
+    static constexpr size_t dispatch_entries = 1 << 15;
+    static size_t DispatchIndex(u64 descriptor);
+    std::unique_ptr<std::array<DispatchEntry, dispatch_entries>> dispatch_cache;
+    /// Code emitter: Jumps to the block for the current state, entered under the guest MXCSR or, if mxcsr_already_exited, the host MXCSR
+    void EmitDispatch(bool mxcsr_already_exited);
 
     const HostFeature host_features;
 };

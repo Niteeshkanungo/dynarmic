@@ -19,6 +19,7 @@
 #include "dynarmic/backend/x64/emit_x64_memory.h"
 #include "dynarmic/backend/x64/exclusive_monitor_friend.h"
 #include "dynarmic/backend/x64/perf_map.h"
+#include "dynarmic/backend/x64/stack_layout.h"
 #include "dynarmic/common/spin_lock_x64.h"
 #include "dynarmic/common/x64_disassemble.h"
 #include "dynarmic/interface/exclusive_monitor.h"
@@ -327,7 +328,97 @@ void A64EmitX64::EmitA64ClearExclusive(A64EmitContext&, IR::Inst*) {
     code.mov(code.byte[r15 + offsetof(A64JitState, exclusive_state)], u8(0));
 }
 
+// With external_exclusive_monitor the embedder owns the reservations: an
+// exclusive load marks them and an exclusive store checks and consumes them
+// through MemoryReadExclusive and MemoryWriteExclusive, at the instruction's
+// recorded position. The JIT keeps no exclusive state of its own.
+template<std::size_t bitsize>
+void A64EmitX64::EmitExternalExclusiveReadMemory(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool ordered = IsOrdered(args[2].GetImmediateAccType());
+
+    if constexpr (bitsize != 128) {
+        ctx.reg_alloc.HostCall(inst, {}, args[1]);
+        EmitRecordAccessPosition(ctx, inst);
+        code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
+        if (ordered) {
+            code.mfence();
+        }
+        code.CallLambda(
+            [](A64::UserConfig& conf, A64::VAddr vaddr) -> u64 {
+                return conf.callbacks->MemoryReadExclusive(vaddr, bitsize / 8)[0];
+            });
+        code.ZeroExtendFrom(bitsize, code.ABI_RETURN);
+    } else {
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        ctx.reg_alloc.Use(args[1], ABI_PARAM2);
+        ctx.reg_alloc.EndOfAllocScope();
+        ctx.reg_alloc.HostCall(nullptr);
+        EmitRecordAccessPosition(ctx, inst);
+        code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
+        ctx.reg_alloc.AllocStackSpace(16 + ABI_SHADOW_SPACE);
+        code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE]);
+        if (ordered) {
+            code.mfence();
+        }
+        code.CallLambda(
+            [](A64::UserConfig& conf, A64::VAddr vaddr, Vector& ret) {
+                ret = conf.callbacks->MemoryReadExclusive(vaddr, 16);
+            });
+        code.movups(result, xword[rsp + ABI_SHADOW_SPACE]);
+        ctx.reg_alloc.ReleaseStackSpace(16 + ABI_SHADOW_SPACE);
+        ctx.reg_alloc.DefineValue(inst, result);
+    }
+
+    EmitCheckMemoryAbort(ctx, inst);
+}
+
+template<std::size_t bitsize>
+void A64EmitX64::EmitExternalExclusiveWriteMemory(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool ordered = IsOrdered(args[3].GetImmediateAccType());
+
+    if constexpr (bitsize != 128) {
+        ctx.reg_alloc.HostCall(inst, {}, args[1], args[2]);
+    } else {
+        ctx.reg_alloc.Use(args[1], ABI_PARAM2);
+        ctx.reg_alloc.Use(args[2], HostLoc::XMM1);
+        ctx.reg_alloc.EndOfAllocScope();
+        ctx.reg_alloc.HostCall(inst);
+    }
+
+    if (ordered) {
+        code.mfence();
+    }
+    EmitRecordAccessPosition(ctx, inst);
+    code.mov(code.ABI_PARAM1, reinterpret_cast<u64>(&conf));
+    if constexpr (bitsize != 128) {
+        code.CallLambda(
+            [](A64::UserConfig& conf, A64::VAddr vaddr, u64 value) -> u32 {
+                return conf.callbacks->MemoryWriteExclusive(vaddr, bitsize / 8, Vector{value, 0}) ? 0 : 1;
+            });
+    } else {
+        ctx.reg_alloc.AllocStackSpace(16 + ABI_SHADOW_SPACE);
+        code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE]);
+        code.movaps(xword[code.ABI_PARAM3], xmm1);
+        code.CallLambda(
+            [](A64::UserConfig& conf, A64::VAddr vaddr, Vector& value) -> u32 {
+                return conf.callbacks->MemoryWriteExclusive(vaddr, 16, value) ? 0 : 1;
+            });
+        ctx.reg_alloc.ReleaseStackSpace(16 + ABI_SHADOW_SPACE);
+    }
+    if (ordered) {
+        code.mfence();
+    }
+
+    EmitCheckMemoryAbort(ctx, inst);
+}
+
 void A64EmitX64::EmitA64ExclusiveReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {
+    if (conf.external_exclusive_monitor) {
+        EmitExternalExclusiveReadMemory<8>(ctx, inst);
+        return;
+    }
     if (conf.fastmem_exclusive_access) {
         EmitExclusiveReadMemoryInline<8, &A64::UserCallbacks::MemoryRead8>(ctx, inst);
     } else {
@@ -336,6 +427,10 @@ void A64EmitX64::EmitA64ExclusiveReadMemory8(A64EmitContext& ctx, IR::Inst* inst
 }
 
 void A64EmitX64::EmitA64ExclusiveReadMemory16(A64EmitContext& ctx, IR::Inst* inst) {
+    if (conf.external_exclusive_monitor) {
+        EmitExternalExclusiveReadMemory<16>(ctx, inst);
+        return;
+    }
     if (conf.fastmem_exclusive_access) {
         EmitExclusiveReadMemoryInline<16, &A64::UserCallbacks::MemoryRead16>(ctx, inst);
     } else {
@@ -344,6 +439,10 @@ void A64EmitX64::EmitA64ExclusiveReadMemory16(A64EmitContext& ctx, IR::Inst* ins
 }
 
 void A64EmitX64::EmitA64ExclusiveReadMemory32(A64EmitContext& ctx, IR::Inst* inst) {
+    if (conf.external_exclusive_monitor) {
+        EmitExternalExclusiveReadMemory<32>(ctx, inst);
+        return;
+    }
     if (conf.fastmem_exclusive_access) {
         EmitExclusiveReadMemoryInline<32, &A64::UserCallbacks::MemoryRead32>(ctx, inst);
     } else {
@@ -352,6 +451,10 @@ void A64EmitX64::EmitA64ExclusiveReadMemory32(A64EmitContext& ctx, IR::Inst* ins
 }
 
 void A64EmitX64::EmitA64ExclusiveReadMemory64(A64EmitContext& ctx, IR::Inst* inst) {
+    if (conf.external_exclusive_monitor) {
+        EmitExternalExclusiveReadMemory<64>(ctx, inst);
+        return;
+    }
     if (conf.fastmem_exclusive_access) {
         EmitExclusiveReadMemoryInline<64, &A64::UserCallbacks::MemoryRead64>(ctx, inst);
     } else {
@@ -360,6 +463,10 @@ void A64EmitX64::EmitA64ExclusiveReadMemory64(A64EmitContext& ctx, IR::Inst* ins
 }
 
 void A64EmitX64::EmitA64ExclusiveReadMemory128(A64EmitContext& ctx, IR::Inst* inst) {
+    if (conf.external_exclusive_monitor) {
+        EmitExternalExclusiveReadMemory<128>(ctx, inst);
+        return;
+    }
     if (conf.fastmem_exclusive_access) {
         EmitExclusiveReadMemoryInline<128, &A64::UserCallbacks::MemoryRead128>(ctx, inst);
     } else {
@@ -368,6 +475,10 @@ void A64EmitX64::EmitA64ExclusiveReadMemory128(A64EmitContext& ctx, IR::Inst* in
 }
 
 void A64EmitX64::EmitA64ExclusiveWriteMemory8(A64EmitContext& ctx, IR::Inst* inst) {
+    if (conf.external_exclusive_monitor) {
+        EmitExternalExclusiveWriteMemory<8>(ctx, inst);
+        return;
+    }
     if (conf.fastmem_exclusive_access) {
         EmitExclusiveWriteMemoryInline<8, &A64::UserCallbacks::MemoryWriteExclusive8>(ctx, inst);
     } else {
@@ -376,6 +487,10 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory8(A64EmitContext& ctx, IR::Inst* ins
 }
 
 void A64EmitX64::EmitA64ExclusiveWriteMemory16(A64EmitContext& ctx, IR::Inst* inst) {
+    if (conf.external_exclusive_monitor) {
+        EmitExternalExclusiveWriteMemory<16>(ctx, inst);
+        return;
+    }
     if (conf.fastmem_exclusive_access) {
         EmitExclusiveWriteMemoryInline<16, &A64::UserCallbacks::MemoryWriteExclusive16>(ctx, inst);
     } else {
@@ -384,6 +499,10 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory16(A64EmitContext& ctx, IR::Inst* in
 }
 
 void A64EmitX64::EmitA64ExclusiveWriteMemory32(A64EmitContext& ctx, IR::Inst* inst) {
+    if (conf.external_exclusive_monitor) {
+        EmitExternalExclusiveWriteMemory<32>(ctx, inst);
+        return;
+    }
     if (conf.fastmem_exclusive_access) {
         EmitExclusiveWriteMemoryInline<32, &A64::UserCallbacks::MemoryWriteExclusive32>(ctx, inst);
     } else {
@@ -392,6 +511,10 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory32(A64EmitContext& ctx, IR::Inst* in
 }
 
 void A64EmitX64::EmitA64ExclusiveWriteMemory64(A64EmitContext& ctx, IR::Inst* inst) {
+    if (conf.external_exclusive_monitor) {
+        EmitExternalExclusiveWriteMemory<64>(ctx, inst);
+        return;
+    }
     if (conf.fastmem_exclusive_access) {
         EmitExclusiveWriteMemoryInline<64, &A64::UserCallbacks::MemoryWriteExclusive64>(ctx, inst);
     } else {
@@ -400,6 +523,10 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory64(A64EmitContext& ctx, IR::Inst* in
 }
 
 void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* inst) {
+    if (conf.external_exclusive_monitor) {
+        EmitExternalExclusiveWriteMemory<128>(ctx, inst);
+        return;
+    }
     if (conf.fastmem_exclusive_access) {
         EmitExclusiveWriteMemoryInline<128, &A64::UserCallbacks::MemoryWriteExclusive128>(ctx, inst);
     } else {
@@ -407,7 +534,70 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
     }
 }
 
-void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::Label* end) {
+// After a direct store to a writable page, compare the shared watch revision
+// with the revision the installed page slots describe. When another core
+// watched a page since, report the completed store so its watcher sees it.
+// x86 may order a store after a later load, so a locked operation fences the
+// store before the revision is read; watchers publish the revision before
+// rereading the bytes.
+void A64EmitX64::EmitObserveDirectStore(A64EmitContext& ctx, Xbyak::Reg64 vaddr, size_t bitsize, const SharedLabel& end) {
+    if (!conf.page_table_watch_revision) {
+        return;
+    }
+    ASSERT(conf.page_table_write_revision);
+    // The callback path also reaches end, so this allocates no registers:
+    // a spill here would be skipped on that path. pop leaves the flags.
+    code.lock();
+    code.or_(code.dword[rsp], 0);
+    code.push(rax);
+    code.push(rcx);
+    code.mov(rax, reinterpret_cast<u64>(conf.page_table_watch_revision));
+    code.mov(rax, qword[rax]);
+    code.mov(rcx, reinterpret_cast<u64>(conf.page_table_write_revision));
+    code.cmp(rax, qword[rcx]);
+    code.pop(rcx);
+    code.pop(rax);
+    const SharedLabel observed = GenSharedLabel();
+    code.jne(*observed, code.T_NEAR);
+    ctx.deferred_emits.emplace_back([=, this] {
+        code.L(*observed);
+        // The push helper expects a function entry's alignment, as after a call.
+        code.sub(rsp, 8);
+        ABI_PushCallerSaveRegistersAndAdjustStack(code);
+        code.mov(rax, vaddr);
+        Devirtualize<&A64::UserCallbacks::MemoryWriteObserved>(conf.callbacks).EmitCall(code, [&](RegList param) {
+            code.mov(param[0], rax);
+            code.mov(param[1].cvt32(), static_cast<u32>(bitsize / 8));
+        });
+        ABI_PopCallerSaveRegistersAndAdjustStack(code);
+        code.add(rsp, 8);
+        code.jmp(*end, code.T_NEAR);
+    });
+}
+
+// Record the accessing instruction's PC and the ticks remaining before it,
+// for an embedder that serves the access at its exact position. Ticks are
+// charged at block end, so the instructions before it in the block are
+// subtracted.
+void A64EmitX64::EmitRecordAccessPosition(A64EmitContext& ctx, IR::Inst* inst) {
+    if (!conf.track_memory_access || !conf.enable_cycle_counting) {
+        return;
+    }
+    const A64::LocationDescriptor start{ctx.block.Location()};
+    const A64::LocationDescriptor here{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
+    const u64 prefix = (here.PC() - start.PC()) / 4;
+    code.push(rax);
+    code.mov(rax, qword[rsp + 8 + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)]);
+    if (prefix != 0) {
+        code.sub(rax, static_cast<u32>(prefix));
+    }
+    code.mov(qword[r15 + offsetof(A64JitState, access_ticks_remaining)], rax);
+    code.mov(rax, here.PC());
+    code.mov(qword[r15 + offsetof(A64JitState, access_pc)], rax);
+    code.pop(rax);
+}
+
+void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end) {
     if (!conf.check_halt_on_memory_access) {
         return;
     }
@@ -416,11 +606,23 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
 
     const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
 
-    code.test(dword[r15 + offsetof(A64JitState, halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));
+    // The access's result may be in any register; pop leaves the flags.
+    code.push(rax);
+    code.test(code.HaltWord(rax), static_cast<u32>(HaltReason::MemoryAbort));
+    code.pop(rax);
     if (end) {
         code.jz(*end, code.T_NEAR);
     } else {
         code.jz(skip, code.T_NEAR);
+    }
+    if (conf.enable_cycle_counting) {
+        // Ticks are charged at block end: charge the instructions before the
+        // aborting access, which retire, but not the access itself.
+        const A64::LocationDescriptor start{ctx.block.Location()};
+        const u64 prefix = (current_location.PC() - start.PC()) / 4;
+        if (prefix != 0) {
+            code.sub(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], static_cast<u32>(prefix));
+        }
     }
     code.mov(rax, current_location.PC());
     code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);

@@ -56,7 +56,7 @@ public:
     static Value EmptyNZCVImmediateMarker();
 
     bool IsIdentity() const;
-    bool IsEmpty() const;
+    bool IsEmpty() const { return type == Type::Void; }
     bool IsImmediate() const;
     Type GetType() const;
 

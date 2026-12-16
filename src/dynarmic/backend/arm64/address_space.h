@@ -22,6 +22,24 @@
 
 namespace Dynarmic::Backend::Arm64 {
 
+// Descriptors keep the guest PC in their low bits and code pointers are
+// instruction aligned, so the identity hash of std::hash leaves most power-of-two
+// buckets unused and clusters a PC's descriptors. Mix the bits instead.
+struct MixedHash {
+    size_t operator()(u64 value) const noexcept {
+        value ^= value >> 33;
+        value *= 0xff51afd7ed558ccdULL;
+        value ^= value >> 33;
+        return static_cast<size_t>(value);
+    }
+    size_t operator()(IR::LocationDescriptor descriptor) const noexcept {
+        return (*this)(descriptor.Value());
+    }
+    size_t operator()(CodePtr pointer) const noexcept {
+        return (*this)(reinterpret_cast<u64>(pointer));
+    }
+};
+
 class AddressSpace {
 public:
     explicit AddressSpace(size_t code_cache_size);
@@ -75,13 +93,13 @@ protected:
 
     // A IR::LocationDescriptor will have one current CodePtr.
     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
-    tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
+    tsl::robin_map<IR::LocationDescriptor, CodePtr, MixedHash> block_entries;
     // Generated code grows monotonically until the cache is reset.
     using BlockLocation = std::pair<CodePtr, IR::LocationDescriptor>;
     std::vector<BlockLocation> reverse_block_entries;
     const BlockLocation* ReverseLookup(CodePtr host_pc) const;
-    tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
-    tsl::robin_map<IR::LocationDescriptor, std::vector<CodePtr>> block_references;
+    tsl::robin_map<CodePtr, EmittedBlockInfo, MixedHash> block_infos;
+    tsl::robin_map<IR::LocationDescriptor, std::vector<CodePtr>, MixedHash> block_references;
 
     ExceptionHandler exception_handler;
     FastmemManager fastmem_manager;
@@ -101,9 +119,13 @@ protected:
         void* read_memory_64;
         void* read_memory_128;
         void* wrapped_read_memory_8;
+        void* scalar_read_memory_8 = nullptr;
         void* wrapped_read_memory_16;
+        void* scalar_read_memory_16 = nullptr;
         void* wrapped_read_memory_32;
+        void* scalar_read_memory_32 = nullptr;
         void* wrapped_read_memory_64;
+        void* scalar_read_memory_64 = nullptr;
         void* wrapped_read_memory_128;
         void* exclusive_read_memory_8;
         void* exclusive_read_memory_16;
@@ -116,10 +138,15 @@ protected:
         void* write_memory_64;
         void* write_memory_128;
         void* wrapped_write_memory_8;
+        void* scalar_write_memory_8 = nullptr;
         void* wrapped_write_memory_16;
+        void* scalar_write_memory_16 = nullptr;
         void* wrapped_write_memory_32;
+        void* scalar_write_memory_32 = nullptr;
         void* wrapped_write_memory_64;
+        void* scalar_write_memory_64 = nullptr;
         void* wrapped_write_memory_128;
+        void* observed_write_memory;
         void* exclusive_write_memory_8;
         void* exclusive_write_memory_16;
         void* exclusive_write_memory_32;
@@ -128,6 +155,7 @@ protected:
 
         void* call_svc;
         void* exception_raised;
+        void* system_instruction_raised;
         void* dc_raised;
         void* ic_raised;
         void* isb_raised;

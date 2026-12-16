@@ -14,6 +14,9 @@
 namespace Dynarmic::A64 {
 
 bool TranslatorVisitor::InterpretThisInstruction() {
+    if (options.hook_system_instructions) {
+        return RaiseException(Exception::UnsupportedInstruction);
+    }
     ir.SetTerm(IR::Term::Interpret(*ir.current_location));
     return false;
 }
@@ -34,9 +37,9 @@ bool TranslatorVisitor::UnallocatedEncoding() {
     return RaiseException(Exception::UnallocatedEncoding);
 }
 
-bool TranslatorVisitor::RaiseException(Exception exception) {
+bool TranslatorVisitor::RaiseException(Exception exception, u32 instruction) {
     ir.SetPC(ir.Imm64(ir.current_location->PC() + 4));
-    ir.ExceptionRaised(exception);
+    ir.ExceptionRaised(exception, instruction);
     ir.SetTerm(IR::Term::CheckHalt{IR::Term::ReturnToDispatch{}});
     return false;
 }
