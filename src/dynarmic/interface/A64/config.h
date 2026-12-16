@@ -382,11 +382,6 @@ struct UserConfig {
     /// AddTicks and GetTicksRemaining are never called, and no cycle counting is done.
     bool enable_cycle_counting = true;
 
-    /// Refuse a block if its full cost exceeds the remaining ticks. By default
-    /// Run finishes the current block even if it exceeds the budget. With this
-    /// option enabled, callers can use Step to consume a short remainder.
-    bool check_cycle_budget = false;
-
     // Minimum size is about 8MiB. Maximum size is about 128MiB (arm64 host) or 2GiB (x64 host).
     // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
     size_t code_cache_size = 128 * 1024 * 1024;  // bytes

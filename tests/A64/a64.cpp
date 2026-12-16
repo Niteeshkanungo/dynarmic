@@ -74,7 +74,7 @@ TEST_CASE("A64: CLZ", "[a64]") {
     jit.SetVector(1, {0xfffcfffdfffeffff, 0x000F000700030001});
     jit.SetVector(2, {0xfffffffdfffffffe, 0x0000000300000001});
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     REQUIRE(jit.GetVector(3) == Vector{0x0, 0x0001020304050607});
@@ -276,7 +276,7 @@ TEST_CASE("A64: SSHL", "[a64]") {
     jit.SetVector(7, {0x8000000000000000, 0xFFFFFFFFFFFFFFFF});
     jit.SetVector(17, {0x8000000000000000, 0xFFFFFFFFFFFFFFFF});
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(4) == Vector{0xfffffefcf8f0e0c0, 0x0080e0f0f8fcfeff});
@@ -319,7 +319,7 @@ TEST_CASE("A64: USHL", "[a64]") {
     jit.SetVector(7, {0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF});
     jit.SetVector(17, {0x8000000000000000, 0x0000000000000001});
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(4) == Vector{0x003f000000000000, 0x0080e0f0f8fcfeff});
@@ -353,7 +353,7 @@ TEST_CASE("A64: URSHL", "[a64]") {
     jit.SetVector(10, Vector{0xffffffffffffffff, 0x96dc5c140705cd04});
     jit.SetVector(11, Vector{0xffffffffffffffc1, 0x00555555555555f5});
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(0) == Vector{0x00000001'53500000, 0x00000001'00000000});
@@ -704,7 +704,7 @@ TEST_CASE("A64: FMIN (example)", "[a64]") {
     jit.SetVector(2, {0x7fc0000009503366, 0x3ff0000000000000});
     jit.SetVector(3, {0xbff0000000000000, 0x6e4b0a41ffffffff});
 
-    env.ticks_left = 2;
+    env.ticks_left = env.code_mem.size();
     jit.Run();
 
     REQUIRE(jit.GetVector(0) == Vector{0x7fc00000'00000001, 0x00000000'7fd84a37});
@@ -726,7 +726,7 @@ TEST_CASE("A64: FMAX (example)", "[a64]") {
     jit.SetVector(2, {0x7fc0000009503366, 0x3ff0000000000000});
     jit.SetVector(3, {0xbff0000000000000, 0x6e4b0a41ffffffff});
 
-    env.ticks_left = 2;
+    env.ticks_left = env.code_mem.size();
     jit.Run();
 
     REQUIRE(jit.GetVector(0) == Vector{0x7fc00000'09503366, 0x6e4b0a41'7fd84a37});
@@ -748,7 +748,7 @@ TEST_CASE("A64: FMINNM (example)", "[a64]") {
     jit.SetVector(2, {0x7fc0000009503366, 0x3ff0000000000000});
     jit.SetVector(3, {0xfff0000000000000, 0xffffffffffffffff});
 
-    env.ticks_left = 2;
+    env.ticks_left = env.code_mem.size();
     jit.Run();
 
     REQUIRE(jit.GetVector(0) == Vector{0xc1200000'00000001, 0x00000000'7fd84a37});
@@ -770,7 +770,7 @@ TEST_CASE("A64: FMAXNM (example)", "[a64]") {
     jit.SetVector(2, {0x7fc0000009503366, 0x3ff0000000000000});
     jit.SetVector(3, {0xfff0000000000000, 0xffffffffffffffff});
 
-    env.ticks_left = 2;
+    env.ticks_left = env.code_mem.size();
     jit.Run();
 
     REQUIRE(jit.GetVector(0) == Vector{0xc1200000'09503366, 0x6e4b0a41'7fd84a37});
@@ -1627,7 +1627,7 @@ TEST_CASE("A64: SABD", "[a64]") {
     jit.SetVector(7, vectors[7]);
     jit.SetVector(8, vectors[8]);
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(0) == vectors[0]);
@@ -1644,7 +1644,7 @@ TEST_CASE("A64: SABD", "[a64]") {
     jit.SetVector(7, vectors[8]);
     jit.SetVector(8, vectors[7]);
 
-    env.ticks_left = 4;
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(0) == vectors[0]);
@@ -1664,7 +1664,7 @@ TEST_CASE("A64: UZP{1,2}.2D", "[a64]") {
     jit.SetVector(0, {0xF0F1F2F3F4F5F6F7, 0xE0E1E2E3E4E5E6E7});
     jit.SetVector(1, {0xA0A1A2A3A4A5A6A7, 0xB0B1B2B3B4B5B6B7});
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     REQUIRE(jit.GetVector(2) == Vector{0xF0F1F2F3F4F5F6F7, 0xA0A1A2A3A4A5A6A7});
@@ -1685,7 +1685,7 @@ TEST_CASE("A64: UZP{1,2}.S", "[a64]") {
     jit.SetVector(0, {0xF4F5F6F7'F0F1F2F3, 0xE4E5E6E7'E0E1E2E3});
     jit.SetVector(1, {0xA4A5A6A7'A0A1A2A3, 0xB4B5B6B7'B0B1B2B3});
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     REQUIRE(jit.GetVector(2) == Vector{0xA0A1A2A3'F0F1F2F3, 0});
@@ -1708,7 +1708,7 @@ TEST_CASE("A64: UZP{1,2}.H", "[a64]") {
     jit.SetVector(0, {0xF6F7'F4F5'F2F3'F0F1, 0xE6E7'E4E5'E2E3'E0E1});
     jit.SetVector(1, {0xA6A7'A4A5'A2A3'A0A1, 0xB6B7'B4B5'B2B3'B0B1});
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     REQUIRE(jit.GetVector(2) == Vector{0xA4A5'A0A1'F4F5'F0F1, 0});
@@ -1731,7 +1731,7 @@ TEST_CASE("A64: UZP{1,2}.B", "[a64]") {
     jit.SetVector(0, {0xF7'F6'F5'F4'F3'F2'F1'F0, 0xE7'E6'E5'E4'E3'E2'E1'E0});
     jit.SetVector(1, {0xA7'A6'A5'A4'A3'A2'A1'A0, 0xB7'B6'B5'B4'B3'B2'B1'B0});
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     REQUIRE(jit.GetVector(2) == Vector{0xA6'A4'A2'A0'F6'F4'F2'F0, 0});
@@ -1770,7 +1770,7 @@ TEST_CASE("A64: {S,U}MIN.S, {S,U}MAX.S", "[a64]") {
     jit.SetVector(0, vectors[0]);
     jit.SetVector(1, vectors[1]);
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(2) == vectors[2]);
@@ -1814,7 +1814,7 @@ TEST_CASE("A64: {S,U}MIN.H, {S,U}MAX.H", "[a64]") {
     jit.SetVector(0, vectors[0]);
     jit.SetVector(1, vectors[1]);
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(2) == vectors[2]);
@@ -1858,7 +1858,7 @@ TEST_CASE("A64: {S,U}MIN.B, {S,U}MAX.B", "[a64]") {
     jit.SetVector(0, vectors[0]);
     jit.SetVector(1, vectors[1]);
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(2) == vectors[2]);
@@ -1908,7 +1908,7 @@ TEST_CASE("A64: {S,U}MINP.S, {S,U}MAXP.S", "[a64]") {
     jit.SetVector(0, vectors[0]);
     jit.SetVector(1, vectors[1]);
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(2) == vectors[2]);
@@ -1927,7 +1927,7 @@ TEST_CASE("A64: {S,U}MINP.S, {S,U}MAXP.S", "[a64]") {
     jit.SetVector(0, vectors[10]);
     jit.SetVector(1, vectors[11]);
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(2) == vectors[2]);
@@ -1976,7 +1976,7 @@ TEST_CASE("A64: {S,U}MINP.H, {S,U}MAXP.H", "[a64]") {
     jit.SetVector(0, vectors[0]);
     jit.SetVector(1, vectors[1]);
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(2) == vectors[2]);
@@ -1995,7 +1995,7 @@ TEST_CASE("A64: {S,U}MINP.H, {S,U}MAXP.H", "[a64]") {
     jit.SetVector(0, vectors[10]);
     jit.SetVector(1, vectors[11]);
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(2) == vectors[2]);
@@ -2044,7 +2044,7 @@ TEST_CASE("A64: {S,U}MINP.B, {S,U}MAXP.B", "[a64]") {
     jit.SetVector(0, vectors[0]);
     jit.SetVector(1, vectors[1]);
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(2) == vectors[2]);
@@ -2066,7 +2066,7 @@ TEST_CASE("A64: {S,U}MINP.B, {S,U}MAXP.B", "[a64]") {
     jit.SetVector(0, vectors[10]);
     jit.SetVector(1, vectors[11]);
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(2) == vectors[2]);
@@ -2133,7 +2133,7 @@ TEST_CASE("A64: SQABS", "[a64]") {
     jit.SetVector(12, Vector{0x218630B5'BEC18D71, 0x9042167E'00000000});
     jit.SetVector(13, Vector{0x89C1B48FBC43F53B, 0x5FDD5D671D399E2});
 
-    env.ticks_left = env.code_mem.size();
+    env.ticks_left = env.TicksWithImplicitBranch();
     jit.Run();
 
     CHECK(jit.GetVector(0) == Vector{0x2B'7F'14'2A'77'32'7F'10, 0x63'16'7E'45'7F'33'42'04});

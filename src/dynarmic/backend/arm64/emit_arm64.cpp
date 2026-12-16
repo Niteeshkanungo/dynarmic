@@ -316,8 +316,8 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
     // Reject linked nonlocal targets before they can retire any instructions.
     const bool check_local = supports_local && ebi.local_instructions == 0;
     const auto check_entry = [&](u64 cost, bool local_guard) {
-        const bool budget = conf.enable_cycle_counting && conf.check_cycle_budget && !single_step
-                         && (!conf.guest_a64 || cost != 0);
+        const bool budget = conf.enable_cycle_counting && !single_step
+                         && (conf.guest_a64 ? cost != 0 : conf.check_cycle_budget);
         const bool halt = conf.check_halt_at_block_entry && !single_step;
         if (!budget && !halt && !local_guard) return;
         oaknut::Label refused, fits;
