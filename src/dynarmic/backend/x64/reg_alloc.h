@@ -143,6 +143,7 @@ public:
     void AllocStackSpace(size_t stack_space);
     void ReleaseStackSpace(size_t stack_space);
 
+    bool HasLiveXmms() const;
     void EndOfAllocScope();
 
     void AssertNoMoreUses();

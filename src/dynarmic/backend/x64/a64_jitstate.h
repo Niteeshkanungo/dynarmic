@@ -45,6 +45,14 @@ struct A64JitState {
     u32 guest_MXCSR = 0x00001f80;
     u32 asimd_MXCSR = 0x00009fc0;
     volatile u32 halt_reason = 0;
+    // The word the JIT polls for halt requests: halt_reason, or an embedder's
+    // external_halt_word. Set by the interface before every run.
+    volatile u32* halt_word = nullptr;
+
+    // With track_memory_access, the PC of the instruction whose memory access
+    // is being served by a callback and the ticks remaining before it.
+    u64 access_pc = 0;
+    u64 access_ticks_remaining = 0;
 
     // Exclusive state
     static constexpr u64 RESERVATION_GRANULE_MASK = 0xFFFF'FFFF'FFFF'FFF0ull;

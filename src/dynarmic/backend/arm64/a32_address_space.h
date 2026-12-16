@@ -39,6 +39,7 @@ protected:
     static constexpr size_t dispatch_index_bits = 15;
     static constexpr size_t dispatch_entries = size_t{1} << dispatch_index_bits;
     std::array<DispatchEntry, dispatch_entries> dispatch_cache{};
+    static size_t DispatchIndex(u64 descriptor);
     CodePtr LookupForDispatch(IR::LocationDescriptor descriptor);
 
 };

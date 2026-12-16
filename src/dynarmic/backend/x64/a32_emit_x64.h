@@ -36,6 +36,7 @@ struct A32EmitContext final : public EmitContext {
         return conf.HasOptimization(flag);
     }
 
+    bool guarded_words = false;
     const A32::UserConfig& conf;
 };
 
@@ -61,6 +62,8 @@ protected:
 
     void EmitCheckCycleBudget(const A32EmitContext& ctx, size_t cycles);
     void EmitCondPrelude(const A32EmitContext& ctx);
+    void EmitCountedShift(A32EmitContext& ctx, IR::A32CountedShift loop);
+    void EmitRestoringDivision(A32EmitContext& ctx, IR::A32RestoringDivision division);
 
     struct FastDispatchEntry {
         u64 location_descriptor = 0xFFFF'FFFF'FFFF'FFFFull;
@@ -76,9 +79,14 @@ protected:
     void (*memory_write_128)() = nullptr;  // Dummy
 
     std::map<std::tuple<bool, size_t, int, int>, void (*)()> read_fallbacks;
+    decltype(read_fallbacks) scalar_read_fallbacks;
     std::map<std::tuple<bool, size_t, int, int>, void (*)()> write_fallbacks;
+    decltype(write_fallbacks) scalar_write_fallbacks;
     std::map<std::tuple<bool, size_t, int, int>, void (*)()> exclusive_write_fallbacks;
+    std::map<std::tuple<bool, int, int>, void (*)()> timed_read32_fallbacks;
+    decltype(timed_read32_fallbacks) scalar_timed_read32_fallbacks;
     void GenFastmemFallbacks();
+    void GenTimedRead32Fallback(bool scalar, bool ordered, int vaddr_idx, int value_idx);
 
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_fast_dispatch_hint = nullptr;
@@ -86,6 +94,7 @@ protected:
     void GenTerminalHandlers();
 
     // Microinstruction emitters
+    void EmitCallHostFunction(A32EmitContext& ctx, IR::Inst* inst);
 #define OPCODE(...)
 #define A32OPC(name, type, ...) void EmitA32##name(A32EmitContext& ctx, IR::Inst* inst);
 #define A64OPC(...)
@@ -111,7 +120,10 @@ protected:
     FakeCall FastmemCallback(u64 rip);
 
     // Memory access helpers
+    void EmitRecordAccessPosition(A32EmitContext& ctx, IR::Inst* inst);
+    void EmitObserveDirectStore(A32EmitContext& ctx, Xbyak::Reg64 vaddr, size_t bitsize, const SharedLabel& end);
     void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+    bool EmitTimedReadCall(A32EmitContext& ctx, IR::Inst* inst, size_t bitsize, bool ordered, int vaddr_idx, int value_idx, bool scalar);
     template<std::size_t bitsize, auto callback>
     void EmitMemoryRead(A32EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>

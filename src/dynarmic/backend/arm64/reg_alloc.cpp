@@ -229,6 +229,7 @@ void RegAlloc::UpdateAllUses() {
             const HostLoc location{kind, std::countr_zero(pending)};
             pending &= pending - 1;
             auto& info = ValueInfo(location);
+            ASSERT(!info.locked && !info.realized);
             info.accumulated_uses += std::exchange(info.uses_this_inst, 0);
             if (info.accumulated_uses != info.expected_uses) {
                 continue;
@@ -245,14 +246,6 @@ void RegAlloc::UpdateAllUses() {
     update(HostLoc::Kind::Fpr);
     update(HostLoc::Kind::Flags);
     update(HostLoc::Kind::Spill);
-}
-
-void RegAlloc::AssertAllUnlocked() const {
-    const auto is_unlocked = [](const auto& i) { return !i.locked && !i.realized; };
-    ASSERT(std::all_of(gprs.begin(), gprs.end(), is_unlocked));
-    ASSERT(std::all_of(fprs.begin(), fprs.end(), is_unlocked));
-    ASSERT(is_unlocked(flags));
-    ASSERT(std::all_of(spills.begin(), spills.end(), is_unlocked));
 }
 
 void RegAlloc::AssertNoMoreUses() const {
@@ -445,19 +438,21 @@ template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Gpr>(const IR::Value&
 template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Fpr>(const IR::Value&, const IR::Inst*);
 template int RegAlloc::RealizeReadWriteImpl<HostLoc::Kind::Flags>(const IR::Value&, const IR::Inst*);
 
-int RegAlloc::AllocateRegister(const std::array<HostLocInfo, 32>& regs, const std::vector<int>& order) const {
+int RegAlloc::AllocateRegister(const std::array<HostLocInfo, 32>& regs, std::span<const int> order) const {
     const auto empty = std::find_if(order.begin(), order.end(), [&](int i) { return regs[i].IsCompletelyEmpty(); });
     if (empty != order.end()) {
         return *empty;
     }
 
-    std::vector<int> candidates;
-    std::copy_if(order.begin(), order.end(), std::back_inserter(candidates), [&](int i) { return regs[i].MaybeAllocatable(); });
+    std::array<int, 32> candidates;
+    const auto end = std::copy_if(order.begin(), order.end(), candidates.begin(), [&](int i) { return regs[i].MaybeAllocatable(); });
+    const size_t count = static_cast<size_t>(end - candidates.begin());
+    ASSERT(count != 0);
 
     // TODO: The candidate was chosen randomly before, and a LRU was
     // suggested as an improvement. However, using an incrementing index
     // seems to be close enough. Determine if an LRU is still needed.
-    return candidates[alloc_candidate_index++ % candidates.size()];
+    return candidates[alloc_candidate_index++ % count];
 }
 
 void RegAlloc::SpillGpr(int index) {
@@ -508,6 +503,15 @@ void RegAlloc::ReadWriteFlags(Argument& read, IR::Inst* write) {
         SetLocation(write, {HostLoc::Kind::Flags, 0});
         flags.realized = false;
     }
+}
+
+bool RegAlloc::HasLiveVectors() const {
+    for (const auto& reg : fprs) {
+        if (!reg.IsCompletelyEmpty()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void RegAlloc::SpillFlags() {

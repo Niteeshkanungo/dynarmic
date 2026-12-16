@@ -44,6 +44,13 @@ struct A32JitState {
 
     // Exclusive state
     u32 exclusive_state = 0;
+    u8 observe_stores = 0;
+    /// A second store guard the embedder may share with other threads.
+    /// Native stores take the fallback while either guard is nonzero.
+    const volatile u8* store_guard = &no_store_guard;
+    u64 access_ticks_remaining = ~u64(0);
+
+    static constexpr u8 no_store_guard = 0;
 
     static constexpr size_t RSBSize = 8;  // MUST be a power of 2.
     static constexpr size_t RSBPtrMask = RSBSize - 1;

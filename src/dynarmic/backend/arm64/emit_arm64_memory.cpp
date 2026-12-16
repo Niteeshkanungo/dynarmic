@@ -66,32 +66,32 @@ LinkTarget WriteMemoryLinkTarget(size_t bitsize) {
     UNREACHABLE();
 }
 
-LinkTarget WrappedReadMemoryLinkTarget(size_t bitsize) {
+LinkTarget WrappedReadMemoryLinkTarget(size_t bitsize, bool scalar) {
     switch (bitsize) {
     case 8:
-        return LinkTarget::WrappedReadMemory8;
+        return scalar ? LinkTarget::ScalarReadMemory8 : LinkTarget::WrappedReadMemory8;
     case 16:
-        return LinkTarget::WrappedReadMemory16;
+        return scalar ? LinkTarget::ScalarReadMemory16 : LinkTarget::WrappedReadMemory16;
     case 32:
-        return LinkTarget::WrappedReadMemory32;
+        return scalar ? LinkTarget::ScalarReadMemory32 : LinkTarget::WrappedReadMemory32;
     case 64:
-        return LinkTarget::WrappedReadMemory64;
+        return scalar ? LinkTarget::ScalarReadMemory64 : LinkTarget::WrappedReadMemory64;
     case 128:
         return LinkTarget::WrappedReadMemory128;
     }
     UNREACHABLE();
 }
 
-LinkTarget WrappedWriteMemoryLinkTarget(size_t bitsize) {
+LinkTarget WrappedWriteMemoryLinkTarget(size_t bitsize, bool scalar) {
     switch (bitsize) {
     case 8:
-        return LinkTarget::WrappedWriteMemory8;
+        return scalar ? LinkTarget::ScalarWriteMemory8 : LinkTarget::WrappedWriteMemory8;
     case 16:
-        return LinkTarget::WrappedWriteMemory16;
+        return scalar ? LinkTarget::ScalarWriteMemory16 : LinkTarget::WrappedWriteMemory16;
     case 32:
-        return LinkTarget::WrappedWriteMemory32;
+        return scalar ? LinkTarget::ScalarWriteMemory32 : LinkTarget::WrappedWriteMemory32;
     case 64:
-        return LinkTarget::WrappedWriteMemory64;
+        return scalar ? LinkTarget::ScalarWriteMemory64 : LinkTarget::WrappedWriteMemory64;
     case 128:
         return LinkTarget::WrappedWriteMemory128;
     }
@@ -365,7 +365,9 @@ std::pair<oaknut::XReg, oaknut::XReg> InlinePageTableEmitVAddrLookup(oaknut::Cod
         code.TBNZ(Xscratch0, 0, *fallback);
     }
 
-    if (ctx.conf.page_table_pointer_mask_bits != 0) {
+    // A one-bit store tag has already branched to the fallback above.
+    // Reuse the untagged bias without a second table load or a mask.
+    if (ctx.conf.page_table_pointer_mask_bits != 0 && !(write && ctx.conf.page_table_pointer_mask_bits == 1)) {
         const u64 mask = u64(~u64(0)) << ctx.conf.page_table_pointer_mask_bits;
         code.AND(Xscratch0, Xscratch0, mask);
     }
@@ -500,6 +502,15 @@ CodePtr EmitMemoryStr(oaknut::CodeGenerator& code, int value_idx, oaknut::XReg X
     return fastmem_location;
 }
 
+static bool HasGuardedWordPage(const EmitContext& ctx, const IR::Inst* inst) {
+    if (!ctx.guarded_words) {
+        return false;
+    }
+    const A32::LocationDescriptor start{ctx.block.Location()};
+    const A32::LocationDescriptor here{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
+    return here.PC() == start.PC();
+}
+
 template<size_t bitsize>
 void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -518,10 +529,17 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
 
     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
 
-    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
-    EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
+    if (bitsize == 32 && !ordered && HasGuardedWordPage(ctx, inst)) {
+        code.CBZ(Xfastmem, *fallback);
+        EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xfastmem, Xaddr, false);
+    } else {
+        const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
+        EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
+    }
 
-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
+    // Capture liveness now. Deferred emission runs after register allocation.
+    const bool scalar = ctx.conf.timed_a32_memory && !ordered && bitsize <= 64 && !ctx.reg_alloc.HasLiveVectors();
+    ctx.deferred_emits.emplace_back([&code, &ctx, inst, scalar, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
         code.l(*fallback);
         EmitRecordAccessPosition(code, ctx, inst);
         code.MOV(Xscratch0, Xaddr);
@@ -531,7 +549,7 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
                 code.MOV(Xscratch1, prefix);
             }
         }
-        EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
+        EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize, scalar));
         if (ordered) {
             code.DMB(oaknut::BarrierOp::ISH);
         }
@@ -574,8 +592,13 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
     }
     const bool release_for_watch = bitsize <= 64 && ctx.conf.page_table_watch_revision != 0
                                 && !ctx.conf.absolute_offset_page_table;
-    const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, true, release_for_watch);
-    EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered || release_for_watch);
+    if (bitsize == 32 && !ordered && HasGuardedWordPage(ctx, inst)) {
+        code.CBZ(Xfastmem, *fallback);
+        EmitMemoryStr<bitsize>(code, Rvalue->index(), Xfastmem, Xaddr, false);
+    } else {
+        const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback, true, release_for_watch);
+        EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered || release_for_watch);
+    }
 
     if (ctx.conf.page_table_watch_revision != 0) {
         const auto observed = GenSharedLabel();
@@ -600,7 +623,9 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
         });
     }
 
-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
+    // Capture liveness now. Deferred emission runs after register allocation.
+    const bool scalar = ctx.conf.timed_a32_memory && !ordered && bitsize <= 64 && !ctx.reg_alloc.HasLiveVectors();
+    ctx.deferred_emits.emplace_back([&code, &ctx, inst, scalar, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
         code.l(*fallback);
         EmitRecordAccessPosition(code, ctx, inst);
         if constexpr (bitsize == 128) {
@@ -613,7 +638,7 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
         if (ordered) {
             code.DMB(oaknut::BarrierOp::ISH);
         }
-        EmitRelocation(code, ctx, WrappedWriteMemoryLinkTarget(bitsize));
+        EmitRelocation(code, ctx, WrappedWriteMemoryLinkTarget(bitsize, scalar));
         if (ordered) {
             code.DMB(oaknut::BarrierOp::ISH);
         }
@@ -680,7 +705,9 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
     const auto [Xbase, Xoffset] = FastmemEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
     const auto fastmem_location = EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
 
-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fastmem_location] {
+    // Capture liveness now. Deferred emission runs after register allocation.
+    const bool scalar = ctx.conf.timed_a32_memory && !ordered && bitsize <= 64 && !ctx.reg_alloc.HasLiveVectors();
+    ctx.deferred_emits.emplace_back([&code, &ctx, inst, scalar, marker, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fastmem_location] {
         ctx.ebi.fastmem_patch_info.emplace(
             fastmem_location - ctx.ebi.entry_point,
             FastmemPatchInfo{
@@ -700,7 +727,7 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
                 code.MOV(Xscratch1, prefix);
             }
         }
-        EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
+        EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize, scalar));
         if (ordered) {
             code.DMB(oaknut::BarrierOp::ISH);
         }
@@ -733,11 +760,20 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
     RegAlloc::Realize(Xaddr, Rvalue);
 
     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+    if (ctx.conf.state_observe_stores_offset != 0) {
+        code.LDRB(Wscratch0, Xstate, ctx.conf.state_observe_stores_offset);
+        code.CBNZ(Wscratch0, *fallback);
+        code.LDR(Xscratch0, Xstate, ctx.conf.state_store_guard_offset);
+        code.LDRB(Wscratch0, Xscratch0);
+        code.CBNZ(Wscratch0, *fallback);
+    }
 
     const auto [Xbase, Xoffset] = FastmemEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
     const auto fastmem_location = EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
 
-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fastmem_location] {
+    // Capture liveness now. Deferred emission runs after register allocation.
+    const bool scalar = ctx.conf.timed_a32_memory && !ordered && bitsize <= 64 && !ctx.reg_alloc.HasLiveVectors();
+    ctx.deferred_emits.emplace_back([&code, &ctx, inst, scalar, marker, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fastmem_location] {
         ctx.ebi.fastmem_patch_info.emplace(
             fastmem_location - ctx.ebi.entry_point,
             FastmemPatchInfo{
@@ -760,7 +796,7 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
         if (ordered) {
             code.DMB(oaknut::BarrierOp::ISH);
         }
-        EmitRelocation(code, ctx, WrappedWriteMemoryLinkTarget(bitsize));
+        EmitRelocation(code, ctx, WrappedWriteMemoryLinkTarget(bitsize, scalar));
         if (ordered) {
             code.DMB(oaknut::BarrierOp::ISH);
         }

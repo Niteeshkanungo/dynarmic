@@ -227,6 +227,10 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
         , host_features(GetHostFeatures()) {
     EnableWriting();
     EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE);
+    if (this->cb.EmitLocationDescriptor) {
+        dispatch_cache = std::make_unique<std::array<DispatchEntry, dispatch_entries>>();
+        ClearDispatchCache();
+    }
     GenRunCode(rcp);
 }
 
@@ -260,6 +264,84 @@ void BlockOfCode::DisableWriting() {
 void BlockOfCode::ClearCache() {
     ASSERT(prelude_complete);
     SetCodePtr(code_begin);
+}
+
+void BlockOfCode::ClearDispatchCache() {
+    if (dispatch_cache) {
+        dispatch_cache->fill({});
+    }
+}
+
+size_t BlockOfCode::DispatchIndex(u64 descriptor) {
+    // The same index as the arm64 dispatcher: a single-stepped entry
+    // differs from the ordinary one only in bit 2 of the upper word.
+    const u32 pc = static_cast<u32>(descriptor);
+    const u32 upper = static_cast<u32>(descriptor >> 32);
+    return ((pc >> 2) ^ (upper << 12) ^ (upper >> 3) ^ (upper >> 15)) & (dispatch_entries - 1);
+}
+
+void BlockOfCode::InvalidateDispatch(u64 descriptor) {
+    if (dispatch_cache) {
+        auto& cached = (*dispatch_cache)[DispatchIndex(descriptor)];
+        if (cached.descriptor == descriptor) {
+            cached.entry = nullptr;
+        }
+    }
+}
+
+void BlockOfCode::EmitDispatch(bool mxcsr_already_exited) {
+    // The lookup is host code: it runs under the host MXCSR, so floating
+    // point it does cannot raise the guest's cumulative exception flags.
+    const auto lookup = [&] {
+        if (!mxcsr_already_exited) {
+            SwitchMxcsrIfChanged(false, eax);
+        }
+        cb.LookupBlock->EmitCall(*this);
+        SwitchMxcsrIfChanged(true, ecx);
+    };
+    if (!dispatch_cache) {
+        lookup();
+        jmp(ABI_RETURN);
+        return;
+    }
+
+    // Look up recent blocks inline, as the arm64 dispatcher does. The probe
+    // is integer-only, so it runs under either MXCSR. rbx and rbp are
+    // callee-saved and free between blocks.
+    Xbyak::Label miss;
+    cb.EmitLocationDescriptor(*this);
+    // The same index as DispatchIndex.
+    mov(rcx, rbx);
+    shr(rcx, 32);
+    mov(eax, ecx);
+    shl(eax, 12);
+    mov(ebp, ecx);
+    shr(ebp, 3);
+    xor_(eax, ebp);
+    shr(ecx, 15);
+    xor_(eax, ecx);
+    mov(ecx, ebx);
+    shr(ecx, 2);
+    xor_(eax, ecx);
+    and_(eax, static_cast<u32>(dispatch_entries - 1));
+    shl(eax, 4);
+    static_assert(sizeof(DispatchEntry) == 16);
+    mov(rbp, reinterpret_cast<u64>(dispatch_cache->data()));
+    add(rbp, rax);
+    cmp(rbx, qword[rbp + offsetof(DispatchEntry, descriptor)]);
+    jne(miss);
+    mov(rax, qword[rbp + offsetof(DispatchEntry, entry)]);
+    test(rax, rax);
+    jz(miss);
+    if (mxcsr_already_exited) {
+        SwitchMxcsrIfChanged(true, ecx);
+    }
+    jmp(rax);
+    L(miss);
+    lookup();
+    mov(qword[rbp + offsetof(DispatchEntry, descriptor)], rbx);
+    mov(qword[rbp + offsetof(DispatchEntry, entry)], ABI_RETURN);
+    jmp(ABI_RETURN);
 }
 
 size_t BlockOfCode::SpaceRemaining() const {
@@ -308,6 +390,15 @@ void BlockOfCode::ForceReturnFromRunCode(bool mxcsr_already_exited) {
 void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     Xbyak::Label return_to_caller, return_to_caller_mxcsr_already_exited;
 
+    // Entering guest code from the run and step entries and the
+    // dispatcher, and returning to the caller, switch MXCSR only when it
+    // changes (see SwitchMxcsrIfChanged). EAX is free at each. The
+    // dispatcher's exits jump past these longer switches, so they are near
+    // jumps.
+    const auto switch_mxcsr = [this](bool entry) {
+        SwitchMxcsrIfChanged(entry, eax);
+    };
+
     align();
     run_code = getCurr<RunCodeFuncType>();
 
@@ -328,10 +419,10 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     rcp(*this);
 
-    cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
+    cmp(HaltWord(rax), 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
 
-    SwitchMxcsrOnEntry();
+    switch_mxcsr(true);
     jmp(rbx);
 
     align();
@@ -348,12 +439,14 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     rcp(*this);
 
-    cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
+    const Xbyak::Address step_halt = HaltWord(rax);
+    cmp(step_halt, 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
+    // The pointer load must precede the lock prefix.
     lock();
-    or_(dword[r15 + jsi.offsetof_halt_reason], static_cast<u32>(HaltReason::Step));
+    or_(step_halt, static_cast<u32>(HaltReason::Step));
 
-    SwitchMxcsrOnEntry();
+    switch_mxcsr(true);
     jmp(ABI_PARAM2);
 
     // Dispatcher loop
@@ -361,33 +454,30 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     align();
     return_from_run_code[0] = getCurr<const void*>();
 
-    cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
-    jne(return_to_caller);
+    cmp(HaltWord(rax), 0);
+    jne(return_to_caller, T_NEAR);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
-        jng(return_to_caller);
+        jng(return_to_caller, T_NEAR);
     }
-    cb.LookupBlock->EmitCall(*this);
-    jmp(ABI_RETURN);
+    EmitDispatch(false);
 
     align();
     return_from_run_code[MXCSR_ALREADY_EXITED] = getCurr<const void*>();
 
-    cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
-    jne(return_to_caller_mxcsr_already_exited);
+    cmp(HaltWord(rax), 0);
+    jne(return_to_caller_mxcsr_already_exited, T_NEAR);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
-        jng(return_to_caller_mxcsr_already_exited);
+        jng(return_to_caller_mxcsr_already_exited, T_NEAR);
     }
-    SwitchMxcsrOnEntry();
-    cb.LookupBlock->EmitCall(*this);
-    jmp(ABI_RETURN);
+    EmitDispatch(true);
 
     align();
     return_from_run_code[FORCE_RETURN] = getCurr<const void*>();
     L(return_to_caller);
 
-    SwitchMxcsrOnExit();
+    switch_mxcsr(false);
     // fallthrough
 
     return_from_run_code[MXCSR_ALREADY_EXITED | FORCE_RETURN] = getCurr<const void*>();
@@ -400,14 +490,37 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
         });
     }
 
+    const Xbyak::Address exit_halt = HaltWord(rcx);
     xor_(eax, eax);
     lock();
-    xchg(dword[r15 + jsi.offsetof_halt_reason], eax);
+    xchg(exit_halt, eax);
 
     ABI_PopCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
     ret();
 
     PerfMapRegister(run_code, getCurr(), "dynarmic_dispatcher");
+}
+
+Xbyak::Address BlockOfCode::HaltWord(Xbyak::Reg64 scratch) {
+    if (jsi.offsetof_halt_word == JitStateInfo::no_halt_word) {
+        return dword[r15 + jsi.offsetof_halt_reason];
+    }
+    mov(scratch, qword[r15 + jsi.offsetof_halt_word]);
+    return dword[scratch];
+}
+
+void BlockOfCode::SwitchMxcsrIfChanged(bool entry, Xbyak::Reg32 scratch) {
+    // Loading MXCSR is slow, so it is skipped when MXCSR already holds the
+    // value to load.
+    const auto host = dword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)];
+    const auto guest = dword[r15 + jsi.offsetof_guest_MXCSR];
+    Xbyak::Label unchanged;
+    stmxcsr(entry ? host : guest);
+    mov(scratch, entry ? host : guest);
+    cmp(scratch, entry ? guest : host);
+    je(unchanged);
+    ldmxcsr(entry ? guest : host);
+    L(unchanged);
 }
 
 void BlockOfCode::SwitchMxcsrOnEntry() {
@@ -446,7 +559,10 @@ void BlockOfCode::UpdateTicks() {
 }
 
 void BlockOfCode::LookupBlock() {
+    // Host code runs under the host MXCSR (see the dispatcher loop).
+    SwitchMxcsrIfChanged(false, eax);
     cb.LookupBlock->EmitCall(*this);
+    SwitchMxcsrIfChanged(true, ecx);
 }
 
 void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {

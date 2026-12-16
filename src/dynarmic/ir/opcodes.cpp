@@ -6,8 +6,9 @@
 #include "dynarmic/ir/opcodes.h"
 
 #include <array>
-#include <vector>
+#include <stdexcept>
 
+#include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/type.h"
 
 namespace Dynarmic::IR {
@@ -17,9 +18,14 @@ namespace Dynarmic::IR {
 namespace OpcodeInfo {
 
 struct Meta {
+    template<typename... Args>
+    constexpr Meta(const char* name, Type type, Args... args)
+            : name(name), type(type), arg_types{args...}, arg_count(sizeof...(args)) {}
+
     const char* name;
     Type type;
-    std::vector<Type> arg_types;
+    std::array<Type, max_arg_count> arg_types;
+    size_t arg_count;
 };
 
 constexpr Type Void = Type::Void;
@@ -40,10 +46,10 @@ constexpr Type Cond = Type::Cond;
 constexpr Type Table = Type::Table;
 constexpr Type AccType = Type::AccType;
 
-static const std::array opcode_info{
-#define OPCODE(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
-#define A32OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
-#define A64OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
+static constexpr std::array opcode_info{
+#define OPCODE(name, type, ...) Meta{#name, type __VA_OPT__(, ) __VA_ARGS__},
+#define A32OPC(name, type, ...) Meta{#name, type __VA_OPT__(, ) __VA_ARGS__},
+#define A64OPC(name, type, ...) Meta{#name, type __VA_OPT__(, ) __VA_ARGS__},
 #include "./opcodes.inc"
 #undef OPCODE
 #undef A32OPC
@@ -57,11 +63,15 @@ Type GetTypeOf(Opcode op) {
 }
 
 size_t GetNumArgsOf(Opcode op) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_types.size();
+    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_count;
 }
 
 Type GetArgTypeOf(Opcode op, size_t arg_index) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_types.at(arg_index);
+    const auto& meta = OpcodeInfo::opcode_info.at(static_cast<size_t>(op));
+    if (arg_index >= meta.arg_count) {
+        throw std::out_of_range("opcode argument index");
+    }
+    return meta.arg_types[arg_index];
 }
 
 std::string GetNameOf(Opcode op) {

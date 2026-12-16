@@ -503,6 +503,15 @@ void RegAlloc::ReleaseStackSpace(size_t stack_space) {
     code.add(code.rsp, static_cast<u32>(stack_space));
 }
 
+bool RegAlloc::HasLiveXmms() const {
+    for (HostLoc reg : xmm_order) {
+        if (!LocInfo(reg).IsEmpty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void RegAlloc::EndOfAllocScope() {
     for (auto& iter : hostloc_info) {
         iter.ReleaseAll();

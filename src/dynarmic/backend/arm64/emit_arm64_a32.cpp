@@ -6,8 +6,12 @@
 #include <mcl/bit/bit_field.hpp>
 #include <oaknut/oaknut.hpp>
 
+#include <array>
+
+#include "dynarmic/backend/a32_restoring_division.h"
 #include "dynarmic/backend/arm64/a32_jitstate.h"
 #include "dynarmic/backend/arm64/abi.h"
+
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/backend/arm64/emit_context.h"
 #include "dynarmic/backend/arm64/fpsr_manager.h"
@@ -24,10 +28,24 @@ using namespace oaknut::util;
 
 oaknut::Label EmitA32Cond(oaknut::CodeGenerator& code, EmitContext&, IR::Cond cond) {
     oaknut::Label pass;
-    // TODO: Flags in host flags
     code.LDR(Wscratch0, Xstate, offsetof(A32JitState, cpsr_nzcv));
-    code.MSR(oaknut::SystemReg::NZCV, Xscratch0);
-    code.B(static_cast<oaknut::Cond>(cond), pass);
+    // Conditions that use one guest flag can branch on its saved bit.
+    // Composite conditions use the host's full NZCV test.
+    static constexpr std::array single_flag_bit{30, 30, 29, 29, 31, 31, 28, 28};
+    const auto which = static_cast<size_t>(cond);
+    if (which < single_flag_bit.size()) {
+        const auto bit = single_flag_bit[which];
+        const bool set = cond == IR::Cond::EQ || cond == IR::Cond::CS
+            || cond == IR::Cond::MI || cond == IR::Cond::VS;
+        if (set) {
+            code.TBNZ(Xscratch0, bit, pass);
+        } else {
+            code.TBZ(Xscratch0, bit, pass);
+        }
+    } else {
+        code.MSR(oaknut::SystemReg::NZCV, Xscratch0);
+        code.B(static_cast<oaknut::Cond>(cond), pass);
+    }
     return pass;
 }
 
@@ -64,21 +82,78 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
     oaknut::Label fail;
 
     if (ctx.conf.HasOptimization(OptimizationFlag::BlockLinking) && !is_single_step) {
-        if (ctx.conf.enable_cycle_counting) {
-            code.CMP(Xticks, 0);
-            code.B(LE, fail);
-            EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
-        } else {
+        if (!ctx.conf.enable_cycle_counting) {
             code.LDAR(Wscratch0, Xhalt);
             code.CBNZ(Wscratch0, fail);
-            EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
+        } else if (!ctx.conf.check_cycle_budget) {
+            code.CMP(Xticks, 0);
+            code.B(LE, fail);
         }
+        // Exact blocks check the remaining budget at the destination entry.
+        EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
     }
 
     code.l(fail);
     code.MOV(Wscratch0, A32::LocationDescriptor{terminal.next}.PC());
     code.STR(Wscratch0, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * 15);
     EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+}
+
+void EmitA32CountedShift(oaknut::CodeGenerator& code, EmitContext& ctx, IR::A32CountedShift loop) {
+    using namespace oaknut::util;
+    const auto shifted = offsetof(A32JitState, regs) + sizeof(u32) * loop.shifted;
+    const auto counter = offsetof(A32JitState, regs) + sizeof(u32) * loop.counter;
+    oaknut::Label ordinary;
+
+    // An unsigned value reaches one after floor(log2(value)) shifts.
+    // The body runs once even when the initial value is zero or one.
+    code.LDR(W0, Xstate, shifted);
+    code.CLZ(W1, W0);
+    code.MOV(W2, 31);
+    code.SUB(W1, W2, W1);
+    code.MOV(W2, 1);
+    code.CMP(W1, W2);
+    code.CSEL(W1, W1, W2, GE);
+    code.LSL(X2, X1, 2);
+    code.CMP(Xticks, X2);
+    code.B(LT, ordinary);
+    code.SUB(Xticks, Xticks, X2);
+
+    code.LDR(W2, Xstate, counter);
+    code.LSR(W0, W0, W1);
+    code.ADD(W2, W2, W1);
+    code.STR(W0, Xstate, shifted);
+    code.STR(W2, Xstate, counter);
+    code.CMP(W0, 1);
+    code.MRS(X3, oaknut::SystemReg::NZCV);
+    code.STR(W3, Xstate, offsetof(A32JitState, cpsr_nzcv));
+
+    const auto location = A32::LocationDescriptor{ctx.block.Location()};
+    const auto next = location.AdvancePC(4 * IR::A32CountedShift::instruction_count);
+    EmitA32Terminal(code, ctx, IR::Term::LinkBlock{next}, location, false);
+    code.l(ordinary);
+}
+
+static u64 TryRestoringDivision(A32JitState& state, s64 budget, u32 operands) {
+    return Backend::TryRestoringDivision(state.regs, state.cpsr_nzcv, budget, operands);
+}
+
+void EmitA32RestoringDivision(oaknut::CodeGenerator& code, EmitContext& ctx, IR::A32RestoringDivision division) {
+    using namespace oaknut::util;
+    const u32 operands = u32(division.remainder) | u32(division.divisor) << 4
+                       | u32(division.place) << 8 | u32(division.quotient) << 12;
+    oaknut::Label ordinary;
+    code.MOV(X0, Xstate);
+    code.MOV(X1, Xticks);
+    code.MOV(W2, operands);
+    code.MOV(Xscratch0, reinterpret_cast<u64>(&TryRestoringDivision));
+    code.BLR(Xscratch0);
+    code.CBZ(X0, ordinary);
+    code.SUB(Xticks, Xticks, X0);
+    const auto location = A32::LocationDescriptor{ctx.block.Location()};
+    const auto next = location.AdvancePC(4 * IR::A32RestoringDivision::instruction_count);
+    EmitA32Terminal(code, ctx, IR::Term::LinkBlock{next}, location, false);
+    code.l(ordinary);
 }
 
 void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::LinkBlockFast terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
@@ -410,6 +485,12 @@ void EmitIR<IR::Opcode::A32SetCpsr>(oaknut::CodeGenerator& code, EmitContext& ct
 template<>
 void EmitIR<IR::Opcode::A32SetCpsrNZCV>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (!args[0].IsImmediate() && args[0].CurrentLocationKind() == HostLoc::Kind::Flags) {
+        // Keep the same value resident for subsequent selects.
+        code.MRS(Xscratch0, oaknut::SystemReg::NZCV);
+        code.STR(Wscratch0, Xstate, offsetof(A32JitState, cpsr_nzcv));
+        return;
+    }
     auto Wnzcv = ctx.reg_alloc.ReadW(args[0]);
     RegAlloc::Realize(Wnzcv);
 

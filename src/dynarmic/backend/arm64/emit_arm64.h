@@ -28,6 +28,8 @@ class FPCR;
 }  // namespace Dynarmic::FP
 
 namespace Dynarmic::IR {
+struct A32RestoringDivision;
+struct A32CountedShift;
 class Block;
 class Inst;
 enum class Cond;
@@ -49,9 +51,13 @@ enum class LinkTarget {
     ReadMemory64,
     ReadMemory128,
     WrappedReadMemory8,
+    ScalarReadMemory8,
     WrappedReadMemory16,
+    ScalarReadMemory16,
     WrappedReadMemory32,
+    ScalarReadMemory32,
     WrappedReadMemory64,
+    ScalarReadMemory64,
     WrappedReadMemory128,
     ExclusiveReadMemory8,
     ExclusiveReadMemory16,
@@ -64,9 +70,13 @@ enum class LinkTarget {
     WriteMemory64,
     WriteMemory128,
     WrappedWriteMemory8,
+    ScalarWriteMemory8,
     WrappedWriteMemory16,
+    ScalarWriteMemory16,
     WrappedWriteMemory32,
+    ScalarWriteMemory32,
     WrappedWriteMemory64,
+    ScalarWriteMemory64,
     WrappedWriteMemory128,
     ObservedWriteMemory,
     ExclusiveWriteMemory8,
@@ -126,6 +136,7 @@ struct EmitConfig {
     bool check_halt_on_memory_access;
     bool external_exclusive_monitor = false;
     bool timed_a32_memory = false;
+    u64 a32_transfer_guard = 0;
     size_t state_observe_stores_offset;
     size_t state_store_guard_offset;
     size_t state_access_ticks_offset = 0;
@@ -152,6 +163,7 @@ struct EmitConfig {
     // Timing
     bool wall_clock_cntpct;
     bool enable_cycle_counting;
+    bool check_cycle_budget = false;
     bool guest_a64 = false;
     bool check_halt_at_block_entry = false;
 
@@ -183,6 +195,8 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
 template<IR::Opcode op>
 void EmitIR(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);
 void EmitRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, LinkTarget link_target);
+void EmitA32RestoringDivision(oaknut::CodeGenerator& code, EmitContext& ctx, IR::A32RestoringDivision division);
+void EmitA32CountedShift(oaknut::CodeGenerator& code, EmitContext& ctx, IR::A32CountedShift loop);
 void EmitBlockLinkRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, const IR::LocationDescriptor& descriptor, BlockRelocationType type);
 oaknut::Label EmitA32Cond(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Cond cond);
 oaknut::Label EmitA64Cond(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Cond cond);

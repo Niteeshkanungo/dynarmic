@@ -108,6 +108,7 @@ OPCODE(IsZero32,                                            U1,             U32 
 OPCODE(IsZero64,                                            U1,             U64                                                             )
 OPCODE(TestBit,                                             U1,             U64,            U8                                              )
 OPCODE(ConditionalSelect32,                                 U32,            Cond,           U32,            U32                             )
+OPCODE(ConditionalSelect32WithNZCV,                         U32,            Cond,           U32,            U32,            NZCV            )
 OPCODE(ConditionalSelect64,                                 U64,            Cond,           U64,            U64                             )
 OPCODE(ConditionalSelectNZCV,                               NZCV,           Cond,           NZCV,           NZCV                            )
 OPCODE(LogicalShiftLeft32,                                  U32,            U32,            U8,             U1                              )

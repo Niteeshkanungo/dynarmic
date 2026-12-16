@@ -8,7 +8,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <unordered_map>
 #include <optional>
 
 #include "dynarmic/interface/optimization_flags.h"
@@ -149,8 +151,62 @@ struct UserCallbacks {
     virtual std::uint64_t GetCNTPCT() = 0;
 };
 
+/// Counters the translated code of one guest block updates on every entry.
+struct GuestProfileBlock {
+    std::uint64_t address = 0;
+    std::uint64_t entries = 0;
+    /// Instructions retired by entries made in each phase (0 idle, 1 key).
+    std::uint64_t instructions[2] = {0, 0};
+};
+
+/// Registers x0..x7 of the first entries of a watched address.
+struct GuestProfileWatch {
+    static constexpr std::uint64_t max_samples = 64;
+    std::uint64_t address = 0;
+    std::uint64_t entries = 0;
+    std::uint64_t registers[max_samples][8] = {};
+};
+
+/// Caller-owned profile. Translated code that is emitted while `enabled` is set
+/// counts every block entry; the caller clears the code cache when it changes
+/// `enabled` or the watched set, so no stale translation keeps a different
+/// instrumentation. Records have stable addresses.
+struct GuestProfile {
+    bool enabled = false;
+    std::uint32_t phase = 0;
+    std::deque<GuestProfileBlock> blocks;
+    std::unordered_map<std::uint64_t, GuestProfileBlock*> block_by_address;
+    std::deque<GuestProfileWatch> watches;
+    std::unordered_map<std::uint64_t, GuestProfileWatch*> watch_by_address;
+
+    GuestProfileBlock* Block(std::uint64_t address) {
+        auto& slot = block_by_address[address];
+        if (slot == nullptr) {
+            blocks.emplace_back();
+            blocks.back().address = address;
+            slot = &blocks.back();
+        }
+        return slot;
+    }
+    GuestProfileWatch* Watch(std::uint64_t address) {
+        const auto found = watch_by_address.find(address);
+        return found == watch_by_address.end() ? nullptr : found->second;
+    }
+    void AddWatch(std::uint64_t address) {
+        auto& slot = watch_by_address[address];
+        if (slot == nullptr) {
+            watches.emplace_back();
+            watches.back().address = address;
+            slot = &watches.back();
+        }
+    }
+};
+
 struct UserConfig {
     UserCallbacks* callbacks;
+
+    /// Optional profile the translated code updates at every block entry.
+    GuestProfile* guest_profile = nullptr;
 
     size_t processor_id = 0;
     ExclusiveMonitor* global_monitor = nullptr;

@@ -148,25 +148,25 @@ struct Jit::Impl final {
 
 private:
     void PerformRequestedCacheInvalidation(HaltReason hr) {
-        if (Has(hr, HaltReason::CacheInvalidation)) {
-            std::unique_lock lock{invalidation_mutex};
+        if (Has(hr, HaltReason::CacheInvalidation)) [[unlikely]] {
+            ApplyRequestedCacheInvalidation();
+        }
+    }
 
-            ClearHalt(HaltReason::CacheInvalidation);
+    [[gnu::cold, gnu::noinline]] void ApplyRequestedCacheInvalidation() {
+        std::unique_lock lock{invalidation_mutex};
+        ClearHalt(HaltReason::CacheInvalidation);
 
-            if (invalidate_entire_cache) {
-                current_address_space.ClearCache();
+        if (invalidate_entire_cache) {
+            current_address_space.ClearCache();
+            invalidate_entire_cache = false;
+            invalid_cache_ranges.clear();
+            return;
+        }
 
-                invalidate_entire_cache = false;
-                invalid_cache_ranges.clear();
-                return;
-            }
-
-            if (!invalid_cache_ranges.empty()) {
-                current_address_space.InvalidateCacheRanges(invalid_cache_ranges);
-
-                invalid_cache_ranges.clear();
-                return;
-            }
+        if (!invalid_cache_ranges.empty()) {
+            current_address_space.InvalidateCacheRanges(invalid_cache_ranges);
+            invalid_cache_ranges.clear();
         }
     }
 

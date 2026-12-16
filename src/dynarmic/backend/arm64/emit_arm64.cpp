@@ -6,10 +6,8 @@
 #include "dynarmic/backend/arm64/emit_arm64.h"
 
 #include <oaknut/oaknut.hpp>
-#include <bit>
 
-extern "C" void fujimod_dynarmic_guard_transfer(std::uint64_t ctx, std::uint64_t word, std::uint64_t base);
-
+#include "dynarmic/backend/a32_transfer_guard.h"
 #include "dynarmic/backend/arm64/abi.h"
 #include "dynarmic/backend/arm64/a32_jitstate.h"
 #include "dynarmic/backend/arm64/a64_jitstate.h"
@@ -42,73 +40,81 @@ void EmitIR<IR::Opcode::Breakpoint>(oaknut::CodeGenerator& code, EmitContext&, I
     code.BRK(0);
 }
 
-struct GuardSpan {
-    s32 offset;
-    u32 length;
-    bool write;
-};
-
-static std::optional<GuardSpan> DecodeGuardSpan(u32 word) {
-    const auto major = (word >> 25) & 7;
-    const bool pre = (word & (1 << 24)) != 0;
-    const bool up = (word & (1 << 23)) != 0;
-    const bool data = (word & (1 << 22)) != 0;
-    const bool load = (word & (1 << 20)) != 0;
-    if (major == 4) {
-        const auto length = 4 * std::popcount(word & 0xffffu);
-        return GuardSpan{up ? 4 * pre : -length + 4 * !pre, static_cast<u32>(length), !load};
-    }
-    const bool extra = major <= 1;
-    const bool double_word = extra && (word & 0x0e1000d0) == 0x000000d0;
-    const auto length = extra ? (double_word ? 8u : (word & 0x60) == 0x40 ? 1u : 2u) : data ? 1u : 4u;
-    const bool writes = !load && !(extra && (word & 0x0e1000f0) == 0x000000d0);
-    if (!pre) {
-        return GuardSpan{0, length, writes};
-    }
-    if (extra ? !data : (word & (1 << 25)) != 0) {
-        return std::nullopt;
-    }
-    const s32 offset = extra ? ((word >> 4) & 0xf0) | (word & 15) : word & 4095;
-    return GuardSpan{up ? offset : -offset, length, writes};
-}
-
 template<>
 void EmitIR<IR::Opcode::CallHostFunction>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
     const u64 function = args[0].GetImmediateU64();
-    const auto inline_guard = function == reinterpret_cast<std::uintptr_t>(&fujimod_dynarmic_guard_transfer)
+    const auto inline_guard = ctx.conf.a32_transfer_guard && function == ctx.conf.a32_transfer_guard
+            && ctx.conf.page_table_pointer && inst->GetArg(2).IsImmediate()
         ? DecodeGuardSpan(static_cast<u32>(args[2].GetImmediateU64())) : std::nullopt;
-    ctx.reg_alloc.PrepareForCall(args[1], args[2], args[3]);
-    oaknut::Label slow, done;
-    if (inline_guard) {
-        const auto offset = inline_guard->offset;
-        if (offset >= 0) {
-            code.ADD(Wscratch1, W2, static_cast<u32>(offset));
-        } else {
-            code.SUB(Wscratch1, W2, static_cast<u32>(-offset));
-        }
-        code.UBFX(Xscratch0, Xscratch1, 12, 20);
-        code.LDR(Xscratch0, Xpagetable, Xscratch0, LSL, 3);
-        code.CBZ(Xscratch0, slow);
-        if (inline_guard->write) {
-            code.TBNZ(Xscratch0, 0, slow);
-            if (ctx.conf.state_observe_stores_offset != 0) {
-                code.LDRB(Wscratch0, Xstate, ctx.conf.state_observe_stores_offset);
-                code.CBNZ(Wscratch0, slow);
-                code.LDR(Xscratch0, Xstate, ctx.conf.state_store_guard_offset);
-                code.LDRB(Wscratch0, Xscratch0);
-                code.CBNZ(Wscratch0, slow);
-            }
-        }
-        code.AND(Wscratch1, Wscratch1, 4095);
-        code.CMP(Wscratch1, 4096 - inline_guard->length);
-        code.B(LS, done);
-        code.l(slow);
+    if (!inline_guard) {
+        ctx.reg_alloc.PrepareForCall(args[1], args[2], args[3]);
+        code.MOV(Xscratch0, function);
+        code.BLR(Xscratch0);
+        return;
     }
-    code.MOV(Xscratch0, function);
-    code.BLR(Xscratch0);
-    code.l(done);
+
+    auto Wbase = ctx.reg_alloc.ReadW(args[3]);
+    ctx.fpsr.Spill();
+    ctx.reg_alloc.SpillFlags();
+    RegAlloc::Realize(Wbase);
+    const auto slow = GenSharedLabel(), done = GenSharedLabel();
+    const auto offset = inline_guard->offset;
+    if (offset >= 0) {
+        code.ADD(Wscratch1, Wbase, static_cast<u32>(offset));
+    } else {
+        code.SUB(Wscratch1, Wbase, static_cast<u32>(-offset));
+    }
+    // The guard is emitted only for the first A32 instruction in the block.
+    // Its unordered LDM/STM accesses can share the verified page base in X25.
+    const auto word = args[2].GetImmediateU64();
+    ctx.guarded_words = ((word >> 25) & 7) == 4 && inline_guard->length > 4
+        && ctx.conf.timed_a32_memory && !ctx.conf.fastmem_pointer
+        && ctx.conf.absolute_offset_page_table && ctx.conf.page_table_pointer_mask_bits == 1;
+    const auto Xpage = ctx.guarded_words ? Xfastmem : Xscratch0;
+    if (ctx.guarded_words) {
+        code.TST(Wscratch1, 3);
+        code.B(NE, *slow);
+    }
+    code.UBFX(Xscratch0, Xscratch1, 12, 20);
+    code.LDR(Xpage, Xpagetable, Xscratch0, LSL, 3);
+    code.CBZ(Xpage, *slow);
+    if (inline_guard->write) {
+        code.TBNZ(Xpage, 0, *slow);
+        if (ctx.conf.state_observe_stores_offset != 0) {
+            code.LDRB(Wscratch0, Xstate, ctx.conf.state_observe_stores_offset);
+            code.CBNZ(Wscratch0, *slow);
+            code.LDR(Xscratch0, Xstate, ctx.conf.state_store_guard_offset);
+            code.LDRB(Wscratch0, Xscratch0);
+            code.CBNZ(Wscratch0, *slow);
+        }
+    }
+    code.AND(Wscratch1, Wscratch1, 4095);
+    code.CMP(Wscratch1, 4096 - inline_guard->length);
+    code.B(HI, *slow);
+    if (ctx.guarded_words && !inline_guard->write) {
+        code.AND(Xfastmem, Xfastmem, ~u64{1});
+    }
+    code.l(*done);
+
+    // A mapped span only needs the guest base. Marshal arguments and preserve
+    // the caller's registers when a span actually requires the host callback.
+    ctx.deferred_emits.emplace_back([&code, slow, done, function, base = *Wbase, word,
+                                    guarded_words = ctx.guarded_words, context = args[1].GetImmediateU64()] {
+        code.l(*slow);
+        ABI_PushRegisters(code, ABI_CALLER_SAVE, 0);
+        code.MOV(W2, base);
+        code.MOV(X0, context);
+        code.MOV(X1, word);
+        code.MOV(Xscratch0, function);
+        code.BLR(Xscratch0);
+        ABI_PopRegisters(code, ABI_CALLER_SAVE, 0);
+        if (guarded_words) {
+            code.MOV(Xfastmem, XZR);
+        }
+        code.B(*done);
+    });
 }
 
 template<>
@@ -280,6 +286,12 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
 
     ebi.entry_point = code.xptr<CodePtr>();
 
+    if (const auto division = block.RestoringDivision()) {
+        EmitA32RestoringDivision(code, ctx, *division);
+    } else if (const auto counted_shift = block.CountedShift()) {
+        EmitA32CountedShift(code, ctx, *counted_shift);
+    }
+
     const auto location = block.Location();
     const bool single_step = conf.guest_a64 ? A64::LocationDescriptor{location}.SingleStepping()
                                             : A32::LocationDescriptor{location}.SingleStepping();
@@ -304,7 +316,8 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
     // Reject linked nonlocal targets before they can retire any instructions.
     const bool check_local = supports_local && ebi.local_instructions == 0;
     const auto check_entry = [&](u64 cost, bool local_guard) {
-        const bool budget = conf.enable_cycle_counting && !single_step && cost != 0;
+        const bool budget = conf.enable_cycle_counting && !single_step
+                         && (conf.guest_a64 ? cost != 0 : conf.check_cycle_budget);
         const bool halt = conf.check_halt_at_block_entry && !single_step;
         if (!budget && !halt && !local_guard) return;
         oaknut::Label refused, fits;
@@ -312,7 +325,8 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
             code.CBNZ(Xfastmem.toW(), refused);
         }
         if (budget) {
-            code.CMP(Xticks, cost);
+            // A32 zero-cost replay entries still need a positive budget.
+            code.CMP(Xticks, cost == 0 ? 1 : cost);
             if (halt) code.B(LT, refused);
             else code.B(GE, fits);
         }
@@ -372,7 +386,6 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
         }
 
         reg_alloc.UpdateAllUses();
-        reg_alloc.AssertAllUnlocked();
 
         if (conf.very_verbose_debugging_output) {
             EmitVerboseDebuggingOutput(code, ctx);

@@ -71,6 +71,19 @@ inline SharedLabel GenSharedLabel() {
     return std::make_shared<Xbyak::Label>();
 }
 
+// Descriptors keep the guest PC in their low bits, so the identity hash of
+// std::hash leaves most power-of-two buckets unused and clusters a PC's
+// descriptors. Mix the bits instead.
+struct DescriptorHash {
+    size_t operator()(const IR::LocationDescriptor& descriptor) const noexcept {
+        u64 value = descriptor.Value();
+        value ^= value >> 33;
+        value *= 0xff51afd7ed558ccdULL;
+        value ^= value >> 33;
+        return static_cast<size_t>(value);
+    }
+};
+
 class EmitX64 {
 public:
     struct BlockDescriptor {
@@ -138,8 +151,8 @@ protected:
     // State
     BlockOfCode& code;
     ExceptionHandler exception_handler;
-    tsl::robin_map<IR::LocationDescriptor, BlockDescriptor> block_descriptors;
-    tsl::robin_map<IR::LocationDescriptor, PatchInformation> patch_information;
+    tsl::robin_map<IR::LocationDescriptor, BlockDescriptor, DescriptorHash> block_descriptors;
+    tsl::robin_map<IR::LocationDescriptor, PatchInformation, DescriptorHash> patch_information;
 };
 
 }  // namespace Dynarmic::Backend::X64

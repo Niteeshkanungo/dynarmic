@@ -91,6 +91,9 @@ struct UserCallbacks : public TranslateCallbacks {
     virtual void MemoryWrite16(VAddr vaddr, std::uint16_t value) = 0;
     virtual void MemoryWrite32(VAddr vaddr, std::uint32_t value) = 0;
     virtual void MemoryWrite64(VAddr vaddr, std::uint64_t value) = 0;
+    /// A direct store completed while the store guard was raised: report it
+    /// so the embedder can treat it as a checked store. See recheck_store_guard.
+    virtual void MemoryWriteObserved(VAddr /*vaddr*/, std::uint32_t /*bytes*/) {}
 
     // Writes through these callbacks may not be aligned.
     virtual bool MemoryWriteExclusive8(VAddr /*vaddr*/, std::uint8_t /*value*/, std::uint8_t /*expected*/) { return false; }
@@ -144,6 +147,11 @@ struct UserConfig {
 
     TimedRead32Cache* timed_read32_cache = nullptr;
 
+    /// Optional CallHostFunction target for a block-entry A32 transfer guard.
+    /// The embedder passes its context, the instruction word, and the base
+    /// register value. Only a fully mapped, permitted span may skip the call.
+    void (*transfer_guard)(std::uint64_t, std::uint64_t, std::uint64_t) = nullptr;
+
     size_t processor_id = 0;
     ExclusiveMonitor* global_monitor = nullptr;
 
@@ -186,6 +194,11 @@ struct UserConfig {
     /// set. Indexed by guest page. Each non-null entry points to 16 live
     /// 64-bit bitmap words, with one bit per 4-byte word in the backing page.
     const std::uint64_t* const* code_watch_pages = nullptr;
+    /// x64: after each direct page-table store, reread the store guard and
+    /// report the store through MemoryWriteObserved when it was raised in the
+    /// meantime. The embedder raises the guard before it rereads backing bytes
+    /// to translate them, so no direct store can slip past a new code watch.
+    bool recheck_store_guard = false;
     /// Determines if the pointer in the page_table shall be offseted locally or globally.
     /// 'false' will access page_table[addr >> bits][addr & mask]
     /// 'true'  will access page_table[addr >> bits][addr]
@@ -198,6 +211,8 @@ struct UserConfig {
     /// same integer and update the pointer attribute pair atomically.
     /// If the configured value is 3, all pointers will be forcefully aligned to 8 bytes.
     int page_table_pointer_mask_bits = 0;
+    // An adjacent, untagged A32 table contains absolute offsets for stores.
+    bool split_store_table = false;
     /// Determines if we should detect memory accesses via page_table that straddle are
     /// misaligned. Accesses that straddle page boundaries will fallback to the relevant
     /// memory callback.

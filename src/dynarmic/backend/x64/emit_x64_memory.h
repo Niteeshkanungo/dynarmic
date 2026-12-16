@@ -54,6 +54,8 @@ void EmitDetectMisalignedVAddr(BlockOfCode& code, EmitContext& ctx, size_t bitsi
     const u32 page_align_mask = static_cast<u32>(page_size - 1) & ~align_mask;
 
     SharedLabel detect_boundary = GenSharedLabel(), resume = GenSharedLabel();
+    // The caller keeps the abort label alive until its deferred code is emitted.
+    Xbyak::Label* const abort_label = &abort;
 
     code.jnz(*detect_boundary, code.T_NEAR);
     code.L(*resume);
@@ -64,17 +66,26 @@ void EmitDetectMisalignedVAddr(BlockOfCode& code, EmitContext& ctx, size_t bitsi
         code.and_(tmp, page_align_mask);
         code.cmp(tmp, page_align_mask);
         code.jne(*resume, code.T_NEAR);
-        // NOTE: We expect to fallthrough into abort code here.
+        // Other deferred code may be emitted between this and the abort path.
+        code.jmp(*abort_label, code.T_NEAR);
     });
 }
 
 template<typename EmitContext>
-Xbyak::RegExp EmitVAddrLookup(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr);
+Xbyak::RegExp EmitVAddrLookup(BlockOfCode& code, EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool write);
 
 template<>
-[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr) {
+[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A32EmitContext>(BlockOfCode& code, A32EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool write) {
     const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr();
     const Xbyak::Reg32 tmp = ctx.conf.absolute_offset_page_table ? page.cvt32() : ctx.reg_alloc.ScratchGpr().cvt32();
+
+    if (write && ctx.conf.guard_native_writes) {
+        code.cmp(code.byte[r15 + offsetof(A32JitState, observe_stores)], 0);
+        code.jne(abort, code.T_NEAR);
+        code.mov(page, code.qword[r15 + offsetof(A32JitState, store_guard)]);
+        code.cmp(code.byte[page], 0);
+        code.jne(abort, code.T_NEAR);
+    }
 
     EmitDetectMisalignedVAddr(code, ctx, bitsize, abort, vaddr, tmp.cvt64());
 
@@ -83,7 +94,55 @@ template<>
     code.mov(tmp, vaddr.cvt32());
     code.shr(tmp, static_cast<int>(page_bits));
 
+    if (write && ctx.conf.split_store_table) {
+        code.mov(page, qword[r14 + tmp.cvt64() * sizeof(void*) + sizeof(*ctx.conf.page_table)]);
+        code.test(page, page);
+        code.jz(abort, code.T_NEAR);
+        return page + vaddr;
+    }
     code.mov(page, qword[r14 + tmp.cvt64() * sizeof(void*)]);
+    if (write && ctx.conf.code_watch_pages && bitsize <= 64) {
+        // Read-only pages have bit 0 alone. A guarded page also has bit 1:
+        // one bit per 4-byte word of its backing in code_watch_pages says
+        // which aligned stores must take the callback.
+        const Xbyak::Reg64 bits = ctx.reg_alloc.ScratchGpr();
+        // tmp is the page register with an absolute-offset page table.
+        const Xbyak::Reg32 index = ctx.conf.absolute_offset_page_table ? ctx.reg_alloc.ScratchGpr().cvt32() : tmp;
+        Xbyak::Label direct;
+        code.test(page.cvt8(), 1);
+        code.jz(direct);
+        code.test(page.cvt8(), 2);
+        code.jz(abort, code.T_NEAR);
+        if (bitsize > 8) {
+            code.test(vaddr.cvt32(), static_cast<u32>(bitsize / 8 - 1));
+            code.jnz(abort, code.T_NEAR);
+        }
+        code.mov(index, vaddr.cvt32());
+        code.shr(index, static_cast<int>(page_bits));
+        code.mov(bits, mcl::bit_cast<u64>(ctx.conf.code_watch_pages));
+        code.mov(bits, qword[bits + index.cvt64() * sizeof(void*)]);
+        code.test(bits, bits);
+        code.jz(abort, code.T_NEAR);
+        code.mov(index, vaddr.cvt32());
+        code.shr(index, 8);
+        code.and_(index, 15);
+        code.mov(bits, qword[bits + index.cvt64() * sizeof(u64)]);
+        code.mov(index, vaddr.cvt32());
+        code.shr(index, 2);
+        code.and_(index, 63);
+        code.bt(bits, index.cvt64());
+        code.jc(abort, code.T_NEAR);
+        if (bitsize == 64) {
+            code.inc(index);
+            code.bt(bits, index.cvt64());
+            code.jc(abort, code.T_NEAR);
+        }
+        code.L(direct);
+    } else if (write && ctx.conf.page_table_pointer_mask_bits != 0) {
+        // Read-only pages carry bit 0.
+        code.test(page.cvt8(), 1);
+        code.jnz(abort, code.T_NEAR);
+    }
     if (ctx.conf.page_table_pointer_mask_bits == 0) {
         code.test(page, page);
     } else {
@@ -99,7 +158,7 @@ template<>
 }
 
 template<>
-[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr) {
+[[maybe_unused]] Xbyak::RegExp EmitVAddrLookup<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, size_t bitsize, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool write) {
     const size_t valid_page_index_bits = ctx.conf.page_table_address_space_bits - page_bits;
     const size_t unused_top_bits = 64 - ctx.conf.page_table_address_space_bits;
 
@@ -137,6 +196,11 @@ template<>
         code.jnz(abort, code.T_NEAR);
     }
     code.mov(page, qword[r14 + tmp * sizeof(void*)]);
+    if (write && ctx.conf.page_table_pointer_mask_bits == 1) {
+        // Pages whose stores must use the checked callback carry bit 0.
+        code.test(page.cvt8(), 1);
+        code.jnz(abort, code.T_NEAR);
+    }
     if (ctx.conf.page_table_pointer_mask_bits == 0) {
         code.test(page, page);
     } else {

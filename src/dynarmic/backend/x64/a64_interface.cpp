@@ -63,13 +63,18 @@ public:
             , emitter(block_of_code, conf, jit)
             , polyfill_options(GenPolyfillOptions(block_of_code)) {
         ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
+        AttachHaltWord();
+    }
+
+    void AttachHaltWord() {
+        jit_state.halt_word = conf.external_halt_word ? conf.external_halt_word : &jit_state.halt_reason;
     }
 
     ~Impl() = default;
 
     HaltReason Run() {
         ASSERT(!is_executing);
-        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
+        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(jit_state.halt_word)));
 
         is_executing = true;
         SCOPE_EXIT {
@@ -98,7 +103,7 @@ public:
 
     HaltReason Step() {
         ASSERT(!is_executing);
-        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
+        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(jit_state.halt_word)));
 
         is_executing = true;
         SCOPE_EXIT {
@@ -129,14 +134,15 @@ public:
     void Reset() {
         ASSERT(!is_executing);
         jit_state = {};
+        AttachHaltWord();
     }
 
     void HaltExecution(HaltReason hr) {
-        Atomic::Or(&jit_state.halt_reason, static_cast<u32>(hr));
+        Atomic::Or(jit_state.halt_word, static_cast<u32>(hr));
     }
 
     void ClearHalt(HaltReason hr) {
-        Atomic::And(&jit_state.halt_reason, ~static_cast<u32>(hr));
+        Atomic::And(jit_state.halt_word, ~static_cast<u32>(hr));
     }
 
     u64 GetSP() const {
@@ -228,6 +234,13 @@ public:
         return is_executing;
     }
 
+    std::optional<MemoryAccessPosition> GetMemoryAccessPosition() const {
+        if (!conf.track_memory_access || !conf.enable_cycle_counting || !is_executing) {
+            return std::nullopt;
+        }
+        return MemoryAccessPosition{jit_state.access_pc, jit_state.access_ticks_remaining};
+    }
+
     void DumpDisassembly() const {
         const size_t size = reinterpret_cast<const char*>(block_of_code.getCurr()) - reinterpret_cast<const char*>(block_of_code.GetCodeBegin());
         Common::DumpDisassembledX64(block_of_code.GetCodeBegin(), size);
@@ -274,17 +287,21 @@ private:
                                             {.define_unpredictable_behaviour = conf.define_unpredictable_behaviour,
                                          .wall_clock_cntpct = conf.wall_clock_cntpct,
                                          .hook_system_instructions = conf.hook_system_instructions,
-                                         .coherent_el1_data_cache = conf.coherent_el1_data_cache});
+                                         .coherent_el1_data_cache = conf.coherent_el1_data_cache,
+                                         .external_exclusive_monitor = conf.external_exclusive_monitor});
         Optimization::PolyfillPass(ir_block, polyfill_options);
         Optimization::A64CallbackConfigPass(ir_block, conf);
         Optimization::NamingPass(ir_block);
-        if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
-            Optimization::A64GetSetElimination(ir_block);
-            Optimization::DeadCodeElimination(ir_block);
+        // A memory access that can halt keeps the guest registers written
+        // before it, so the embedder sees the precise state at a data abort.
+        const bool precise = conf.check_halt_on_memory_access;
+        if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
+            Optimization::A64GetSetElimination(ir_block, precise);
+            Optimization::DeadCodeElimination(ir_block, precise);
         }
         if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
             Optimization::ConstantPropagation(ir_block);
-            Optimization::DeadCodeElimination(ir_block);
+            Optimization::DeadCodeElimination(ir_block, precise);
         }
         if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
             Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
@@ -443,7 +460,7 @@ void Jit::SetPstate(u32 value) {
 }
 
 std::optional<MemoryAccessPosition> Jit::GetMemoryAccessPosition() const {
-    return std::nullopt;
+    return impl->GetMemoryAccessPosition();
 }
 
 void Jit::ClearExclusiveState() {

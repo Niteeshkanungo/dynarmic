@@ -17,6 +17,8 @@
 #include <mcl/scope_exit.hpp>
 #include <mcl/stdint.hpp>
 
+#include "dynarmic/backend/a32_restoring_division.h"
+#include "dynarmic/backend/a32_transfer_guard.h"
 #include "dynarmic/backend/x64/a32_jitstate.h"
 #include "dynarmic/backend/x64/abi.h"
 #include "dynarmic/backend/x64/block_of_code.h"
@@ -122,6 +124,11 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
     code.align();
     const u8* const entrypoint = code.getCurr();
 
+    if (const auto division = block.RestoringDivision()) {
+        EmitRestoringDivision(ctx, *division);
+    } else if (const auto counted_shift = block.CountedShift()) {
+        EmitCountedShift(ctx, *counted_shift);
+    }
     EmitCondPrelude(ctx);
     EmitCheckCycleBudget(ctx, block.CycleCount());
 
@@ -174,7 +181,15 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
     const A32::LocationDescriptor descriptor{block.Location()};
     const A32::LocationDescriptor end_location{block.EndLocation()};
 
-    const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_location.PC() - 1);
+    // Also invalidate the fast entry if a word proved beyond this ordinary
+    // block's end changes.
+    u32 end_pc = end_location.PC();
+    if (block.RestoringDivision()) {
+        end_pc = std::max(end_pc, descriptor.PC() + 4 * IR::A32RestoringDivision::instruction_count);
+    } else if (block.CountedShift()) {
+        end_pc = std::max(end_pc, descriptor.PC() + 4 * IR::A32CountedShift::instruction_count);
+    }
+    const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_pc - 1);
     block_ranges.AddRange(range, descriptor);
 
     return RegisterBlock(descriptor, entrypoint, size);
@@ -184,6 +199,7 @@ void A32EmitX64::ClearCache() {
     EmitX64::ClearCache();
     block_ranges.ClearCache();
     ClearFastDispatchTable();
+    code.ClearDispatchCache();
     fastmem_patch_info.clear();
 }
 
@@ -221,6 +237,69 @@ void A32EmitX64::EmitCondPrelude(const A32EmitContext& ctx) {
     }
     EmitTerminal(IR::Term::LinkBlock{ctx.block.ConditionFailedLocation()}, ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     code.L(pass);
+}
+
+void A32EmitX64::EmitCountedShift(A32EmitContext& ctx, IR::A32CountedShift loop) {
+    const auto cycles_remaining = qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)];
+    const auto shifted = MJitStateReg(static_cast<A32::Reg>(loop.shifted));
+    Xbyak::Label ordinary;
+
+    // An unsigned value reaches one after floor(log2(value)) shifts. The body
+    // runs once even when the initial value is zero or one, which bit 1 covers.
+    code.mov(eax, shifted);
+    code.mov(edx, eax);
+    code.or_(edx, 2);
+    code.bsr(edx, edx);
+    code.lea(ecx, ptr[rdx * 4]);
+    code.cmp(cycles_remaining, rcx);
+    code.jl(ordinary, code.T_NEAR);
+    code.sub(cycles_remaining, rcx);
+
+    code.mov(ecx, edx);
+    code.shr(eax, cl);
+    code.add(MJitStateReg(static_cast<A32::Reg>(loop.counter)), edx);
+    code.mov(shifted, eax);
+    // The value ends at one, or at zero when it started below two.
+    code.cmp(eax, 1);
+    code.mov(eax, NZCV::ToX64(0x8000'0000));
+    code.mov(edx, NZCV::ToX64(0x6000'0000));
+    code.cmove(eax, edx);
+    code.mov(dword[r15 + offsetof(A32JitState, cpsr_nzcv)], eax);
+
+    const A32::LocationDescriptor location{ctx.block.Location()};
+    const auto next = location.AdvancePC(4 * IR::A32CountedShift::instruction_count);
+    EmitTerminal(IR::Term::LinkBlock{next}, location, false);
+    code.L(ordinary);
+}
+
+static u64 TryRestoringDivision(A32JitState* state, s64 budget, u32 operands) {
+    u32 nzcv = 0;
+    const u64 ticks = Backend::TryRestoringDivision(state->Reg, nzcv, budget, operands);
+    if (ticks != 0) {
+        state->cpsr_nzcv = NZCV::ToX64(nzcv);
+    }
+    return ticks;
+}
+
+void A32EmitX64::EmitRestoringDivision(A32EmitContext& ctx, IR::A32RestoringDivision division) {
+    const auto cycles_remaining = qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)];
+    const u32 operands = u32(division.remainder) | u32(division.divisor) << 4
+                       | u32(division.place) << 8 | u32(division.quotient) << 12;
+    Xbyak::Label ordinary;
+
+    // Block entry holds no guest values in host registers.
+    code.mov(code.ABI_PARAM1, r15);
+    code.mov(code.ABI_PARAM2, cycles_remaining);
+    code.mov(code.ABI_PARAM3.cvt32(), operands);
+    code.CallFunction(&TryRestoringDivision);
+    code.test(rax, rax);
+    code.jz(ordinary, code.T_NEAR);
+    code.sub(cycles_remaining, rax);
+
+    const A32::LocationDescriptor location{ctx.block.Location()};
+    const auto next = location.AdvancePC(4 * IR::A32RestoringDivision::instruction_count);
+    EmitTerminal(IR::Term::LinkBlock{next}, location, false);
+    code.L(ordinary);
 }
 
 void A32EmitX64::ClearFastDispatchTable() {
@@ -412,6 +491,7 @@ void A32EmitX64::EmitA32GetCpsr(A32EmitContext& ctx, IR::Inst* inst) {
         code.pdep(result, result, tmp);
     } else {
         code.mov(result, dword[r15 + offsetof(A32JitState, upper_location_descriptor)]);
+        code.and_(result, 0b11);
         code.imul(result, result, 0x120);
         code.and_(result, 0x00000220);
 
@@ -479,10 +559,11 @@ void A32EmitX64::EmitA32SetCpsr(A32EmitContext& ctx, IR::Inst* inst) {
     if (code.HasHostFeature(HostFeature::FastBMI2)) {
         // cpsr_et and cpsr_ge
         static_assert(offsetof(A32JitState, upper_location_descriptor) + 4 == offsetof(A32JitState, cpsr_ge));
-        // This mask is 0x7FFF0000, because we do not want the MSB to be sign extended to the upper dword.
+        // This mask is 0x7FFF00F8, because we do not want the MSB to be sign extended to the upper dword.
         static_assert((A32::LocationDescriptor::FPSCR_MODE_MASK & ~0x7FFF0000) == 0);
+        static_assert(A32::LocationDescriptor::TRANSLATION_CONTEXT_MASK == 0xF8);
 
-        code.and_(qword[r15 + offsetof(A32JitState, upper_location_descriptor)], u32(0x7FFF0000));
+        code.and_(qword[r15 + offsetof(A32JitState, upper_location_descriptor)], u32(0x7FFF00F8));
         code.mov(tmp, 0x000f0220);
         code.pext(cpsr, cpsr, tmp);
         code.mov(tmp.cvt64(), 0x01010101'00000003ull);
@@ -494,7 +575,7 @@ void A32EmitX64::EmitA32SetCpsr(A32EmitContext& ctx, IR::Inst* inst) {
         code.xor_(tmp.cvt64(), tmp2.cvt64());
         code.or_(qword[r15 + offsetof(A32JitState, upper_location_descriptor)], tmp.cvt64());
     } else {
-        code.and_(dword[r15 + offsetof(A32JitState, upper_location_descriptor)], u32(0xFFFF0000));
+        code.and_(dword[r15 + offsetof(A32JitState, upper_location_descriptor)], u32(0xFFFF00F8));
         code.mov(tmp, cpsr);
         code.and_(tmp, 0x00000220);
         code.imul(tmp, tmp, 0x00900000);
@@ -807,6 +888,79 @@ void A32EmitX64::EmitA32ExceptionRaised(A32EmitContext& ctx, IR::Inst* inst) {
         code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], code.ABI_RETURN);
         code.SwitchMxcsrOnEntry();
     }
+}
+
+void A32EmitX64::EmitCallHostFunction(A32EmitContext& ctx, IR::Inst* inst) {
+    const u64 function = inst->GetArg(0).GetU64();
+    const bool guarded = conf.transfer_guard && function == reinterpret_cast<u64>(conf.transfer_guard)
+                      && conf.page_table && inst->GetArg(2).IsImmediate();
+    const u64 word = guarded ? inst->GetArg(2).GetU64() : 0;
+    const auto span = guarded ? DecodeGuardSpan(static_cast<u32>(word)) : std::nullopt;
+    if (!span) {
+        EmitX64::EmitCallHostFunction(ctx, inst);
+        return;
+    }
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+
+    // A span inside one mapped page needs no host call. A store also needs a
+    // writable page and stores that are neither observed nor guarded.
+    const Xbyak::Reg64 base = ctx.reg_alloc.UseGpr(args[3]);
+    const Xbyak::Reg32 address = ctx.reg_alloc.ScratchGpr().cvt32();
+    const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr();
+    SharedLabel slow = GenSharedLabel(), done = GenSharedLabel();
+    // The transfer guard covers only the first instruction of this block.
+    ctx.guarded_words = ((word >> 25) & 7) == 4 && span->length > 4
+        && conf.absolute_offset_page_table && conf.page_table_pointer_mask_bits == 1
+        && !conf.fastmem_pointer;
+    code.lea(address, ptr[base + span->offset]);
+    if (ctx.guarded_words) {
+        code.test(address, 3);
+        code.jnz(*slow, code.T_NEAR);
+    }
+    code.mov(page.cvt32(), address);
+    code.shr(page.cvt32(), 12);
+    code.mov(page, qword[r14 + page * sizeof(void*)]);
+    code.test(page, page);
+    code.jz(*slow, code.T_NEAR);
+    code.and_(address, 4095);
+    code.cmp(address, 4096 - span->length);
+    code.ja(*slow, code.T_NEAR);
+    if (span->write) {
+        code.test(page.cvt8(), 1);
+        code.jnz(*slow, code.T_NEAR);
+        if (conf.guard_native_writes) {
+            code.cmp(code.byte[r15 + offsetof(A32JitState, observe_stores)], 0);
+            code.jne(*slow, code.T_NEAR);
+            code.mov(address.cvt64(), qword[r15 + offsetof(A32JitState, store_guard)]);
+            code.cmp(code.byte[address.cvt64()], 0);
+            code.jne(*slow, code.T_NEAR);
+        }
+    }
+    if (ctx.guarded_words) {
+        code.and_(page, -2);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, guarded_page)], page);
+    }
+    code.L(*done);
+
+    // Preserve every caller-saved register only when the host call is needed.
+    ctx.deferred_emits.emplace_back([this, slow, done, function, word, base, reuse = ctx.guarded_words, context = args[1].GetImmediateU64()] {
+        code.L(*slow);
+        // Block code keeps RSP 16-byte aligned; the helper expects a call's
+        // return address on the stack.
+        code.sub(rsp, 8);
+        ABI_PushCallerSaveRegistersAndAdjustStack(code);
+        code.mov(code.ABI_PARAM3, base);
+        code.mov(code.ABI_PARAM1, context);
+        code.mov(code.ABI_PARAM2, word);
+        code.mov(rax, function);
+        code.call(rax);
+        ABI_PopCallerSaveRegistersAndAdjustStack(code);
+        code.add(rsp, 8);
+        if (reuse) {
+            code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, guarded_page)], 0);
+        }
+        code.jmp(*done, code.T_NEAR);
+    });
 }
 
 static u32 GetFpscrImpl(A32JitState* jit_state) {
@@ -1311,6 +1465,7 @@ void A32EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
 
 void A32EmitX64::Unpatch(const IR::LocationDescriptor& location) {
     EmitX64::Unpatch(location);
+    code.InvalidateDispatch(location.Value());
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
         code.DisableWriting();
         (*fast_dispatch_table_lookup)(location.Value()) = {};

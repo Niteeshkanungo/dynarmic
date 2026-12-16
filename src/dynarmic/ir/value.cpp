@@ -97,10 +97,6 @@ bool Value::IsImmediate() const {
     return type != Type::Opaque;
 }
 
-bool Value::IsEmpty() const {
-    return type == Type::Void;
-}
-
 Type Value::GetType() const {
     if (IsIdentity())
         return inner.inst->GetArg(0).GetType();

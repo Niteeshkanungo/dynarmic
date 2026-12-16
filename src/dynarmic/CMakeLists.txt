@@ -1,6 +1,8 @@
 include(TargetArchitectureSpecificSources)
 
 add_library(dynarmic
+    backend/a32_restoring_division.h
+    backend/a32_transfer_guard.h
     backend/block_range_information.cpp
     backend/block_range_information.h
     backend/exception_handler.h

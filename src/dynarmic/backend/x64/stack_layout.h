@@ -27,6 +27,7 @@ struct alignas(16) StackLayout {
     u32 save_host_MXCSR;
 
     bool check_bit;
+    u64 guarded_page;
 };
 
 #ifdef _MSC_VER

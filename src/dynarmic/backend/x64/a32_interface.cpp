@@ -38,6 +38,13 @@ static RunCodeCallbacks GenRunCodeCallbacks(A32::UserCallbacks* cb, CodePtr (*Lo
         std::make_unique<ArgCallback>(Devirtualize<&A32::UserCallbacks::AddTicks>(cb)),
         std::make_unique<ArgCallback>(Devirtualize<&A32::UserCallbacks::GetTicksRemaining>(cb)),
         conf.enable_cycle_counting,
+        conf.HasOptimization(OptimizationFlag::FastDispatch) ? [](BlockOfCode& code) {
+            // The same descriptor as A32JitState::GetUniqueHash.
+            code.mov(code.ebx, code.dword[code.r15 + offsetof(A32JitState, upper_location_descriptor)]);
+            code.shl(code.rbx, 32);
+            code.mov(code.ecx, code.dword[code.r15 + offsetof(A32JitState, Reg) + 15 * sizeof(u32)]);
+            code.or_(code.rbx, code.rcx);
+        } : std::function<void(BlockOfCode&)>{},
     };
 }
 
@@ -126,7 +133,9 @@ struct Jit::Impl {
 
     void Reset() {
         ASSERT(!jit_interface->is_executing);
+        const auto store_guard = jit_state.store_guard;
         jit_state = {};
+        jit_state.store_guard = store_guard;
     }
 
     void HaltExecution(HaltReason hr) {
@@ -139,6 +148,18 @@ struct Jit::Impl {
 
     void ClearExclusiveState() {
         jit_state.exclusive_state = 0;
+    }
+
+    void ObserveStores(bool enabled) {
+        jit_state.observe_stores = static_cast<u8>(enabled);
+    }
+
+    void SetStoreGuard(const volatile std::uint8_t* guard) {
+        jit_state.store_guard = guard ? guard : &A32JitState::no_store_guard;
+    }
+
+    std::uint64_t AccessTicksRemaining() const {
+        return jit_state.access_ticks_remaining;
     }
 
     std::array<u32, 16>& Regs() {
@@ -163,6 +184,12 @@ struct Jit::Impl {
 
     void SetCpsr(u32 value) {
         return jit_state.SetCpsr(value);
+    }
+
+    void SetTranslationContext(std::uint32_t value) {
+        const auto mask = A32::LocationDescriptor::TRANSLATION_CONTEXT_MASK;
+        jit_state.upper_location_descriptor =
+            (jit_state.upper_location_descriptor & ~mask) | ((value << 3) & mask);
     }
 
     u32 Fpscr() const {
@@ -216,14 +243,19 @@ private:
         IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
         Optimization::PolyfillPass(ir_block, polyfill_options);
         Optimization::NamingPass(ir_block);
-        if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
-            Optimization::A32GetSetElimination(ir_block, {.convert_nz_to_nzc = true});
-            Optimization::DeadCodeElimination(ir_block);
+        if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
+            // A halt on a memory access leaves the block there. Keep guest
+            // state committed at every access so the exit sees it exactly.
+            Optimization::A32GetSetElimination(ir_block, {
+                .preserve_memory_access_state = conf.check_halt_on_memory_access,
+                .convert_nz_to_nzc = true,
+            });
+            Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
         }
         if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
             Optimization::A32ConstantMemoryReads(ir_block, conf.callbacks);
             Optimization::ConstantPropagation(ir_block);
-            Optimization::DeadCodeElimination(ir_block);
+            Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
         }
         Optimization::IdentityRemovalPass(ir_block);
         Optimization::VerificationPass(ir_block);
@@ -324,12 +356,28 @@ void Jit::SetCpsr(std::uint32_t value) {
     impl->SetCpsr(value);
 }
 
+void Jit::SetTranslationContext(std::uint32_t value) {
+    impl->SetTranslationContext(value);
+}
+
 std::uint32_t Jit::Fpscr() const {
     return impl->Fpscr();
 }
 
 void Jit::SetFpscr(std::uint32_t value) {
     impl->SetFpscr(value);
+}
+
+void Jit::ObserveStores(bool enabled) {
+    impl->ObserveStores(enabled);
+}
+
+void Jit::SetStoreGuard(const volatile std::uint8_t* guard) {
+    impl->SetStoreGuard(guard);
+}
+
+std::uint64_t Jit::AccessTicksRemaining() const {
+    return impl->AccessTicksRemaining();
 }
 
 void Jit::ClearExclusiveState() {
