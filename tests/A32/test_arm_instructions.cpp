@@ -433,6 +433,36 @@ TEST_CASE("arm: Test stepping 3", "[arm]") {
     REQUIRE(jit.Cpsr() == 0x000001d0);
 }
 
+TEST_CASE("arm: Stepping Cond::NV raises UnpredictableInstruction without double terminal", "[arm]") {
+    struct NvTestEnv final : ArmTestEnv {
+        Dynarmic::A32::Jit* jit = nullptr;
+        std::optional<std::pair<u32, Dynarmic::A32::Exception>> raised;
+
+        void ExceptionRaised(u32 pc, Dynarmic::A32::Exception exception) override {
+            raised = {pc, exception};
+            jit->HaltExecution();
+        }
+    };
+
+    NvTestEnv test_env;
+    Dynarmic::A32::Jit jit{GetUserConfig(&test_env)};
+    test_env.jit = &jit;
+    test_env.code_mem = {
+        0xf0000000,  // AND with Cond::NV (obsolete/unpredictable)
+        0xeafffffe,  // b +#0 (infinite loop)
+    };
+
+    jit.Regs()[15] = 0;       // PC = 0
+    jit.SetCpsr(0x000001d0);  // User-mode
+    test_env.ticks_left = 10;
+
+    jit.Step();
+
+    REQUIRE(test_env.raised.has_value());
+    REQUIRE(test_env.raised->first == 0);
+    REQUIRE(test_env.raised->second == Dynarmic::A32::Exception::UnpredictableInstruction);
+}
+
 TEST_CASE("arm: PackedAbsDiffSumS8", "[arm][A32]") {
     // This was a randomized test-case that was failing.
     // In circumstances there were cases when the upper 32 bits of an argument to psadbw were not zero.
